@@ -1232,6 +1232,14 @@ vec3 trace_environment_color(vec3 ray_dir) {
 	return textureLod(sampler2D(environment, linear_sampler), st / vec2(PI * 2.0, PI), 0.0).rgb;
 }
 
+// <ELIM> How many of a probe's rays began inside geometry: their first hit was
+// a back face. A probe under a liquid's surface or in a sealed brush sees
+// little else, and what it gathers is not the light of the air beside it.
+#ifdef MODE_LIGHT_PROBES
+float probe_rays_begun_inside = 0.0;
+#endif
+// </ELIM>
+
 // <ELIM> r_sky_seen: the first segment reached the sky (a sky face, or a miss).
 // vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, float p_texel_size) {
 vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, float p_texel_size, out bool r_sky_seen) {
@@ -1311,8 +1319,14 @@ vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, f
 			// (direct_light above), so their rasterized emission would double-count.
 			// Albedo and throughput still apply, so light bounced off the emitter keeps
 			// its tint.
+			// A light probe has no direct pass: the emitter a probe ray lands on is
+			// the only way the probe receives that emitter's own light.
 			// light += throughput * emissive * albedo_alpha.a;
+#ifdef MODE_LIGHT_PROBES
+			if ((surface_flags & SURFACE_FLAG_SURFACE_LIGHT) == 0u || depth == 0u) {
+#else
 			if ((surface_flags & SURFACE_FLAG_SURFACE_LIGHT) == 0u) {
+#endif
 				light += throughput * emissive * albedo_alpha.a;
 			}
 			// </ELIM>
@@ -1370,6 +1384,11 @@ vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, f
 			// <ELIM> Opaque bake: a backface hit means the ray entered solid geometry, so
 			// it stops. Upstream's albedo-alpha test is gutter-contaminated near chart
 			// edges and lets rays continue through walls; TURNT bakes no transparency.
+#ifdef MODE_LIGHT_PROBES
+			if (depth == 0u) {
+				probe_rays_begun_inside += 1.0;
+			}
+#endif
 			break;
 			// </ELIM>
 		}
@@ -1867,6 +1886,12 @@ void main() {
 			probe_sh_accum[j].rgb += light * c[j];
 		}
 	}
+
+	// <ELIM> The share of rays begun inside geometry rides in the alpha of the
+	// second coefficient, scaled like the light: 4 times the share once every
+	// pass has run. Nothing at runtime reads a coefficient's alpha.
+	probe_sh_accum[1].a = probe_rays_begun_inside;
+	// </ELIM>
 
 	if (params.ray_from > 0) {
 		for (uint j = 0; j < 9; j++) { //accum from existing

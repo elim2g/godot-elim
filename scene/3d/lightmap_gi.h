@@ -78,6 +78,11 @@ private:
 	// Sky visibility (Lightmapper::get_sky_visibility_texture): one uncompressed R8
 	// layer per atlas slice; stored. Drives the sky reflection's occlusion.
 	Ref<TextureLayered> sky_visibility_texture;
+
+	// The probes sit on a lattice (RenderingServer::lightmap_set_probe_lattice);
+	// stored. A spacing of 0 is the tetrahedra.
+	Vector3 probe_lattice_origin;
+	float probe_lattice_spacing = 0.0;
 	// </ELIM>
 
 	RID lightmap;
@@ -150,6 +155,11 @@ public:
 	bool is_emitter_specular_enabled() const;
 	void set_sky_visibility_texture(const Ref<TextureLayered> &p_texture);
 	Ref<TextureLayered> get_sky_visibility_texture() const;
+	void set_probe_lattice(const Vector3 &p_origin, float p_spacing);
+	void set_probe_lattice_origin(const Vector3 &p_origin);
+	Vector3 get_probe_lattice_origin() const;
+	void set_probe_lattice_spacing(float p_spacing);
+	float get_probe_lattice_spacing() const;
 	// </ELIM>
 
 	void clear();
@@ -232,6 +242,10 @@ private:
 	bool use_texture_for_bounces = true;
 	LightmapGIData::ShadowmaskMode shadowmask_mode = LightmapGIData::SHADOWMASK_MODE_NONE;
 	GenerateProbes gen_probes = GENERATE_PROBES_SUBDIV_8;
+	// <ELIM> See set_probe_lattice.
+	Vector3 probe_lattice_origin;
+	float probe_lattice_spacing = 0.0;
+	// </ELIM>
 	Ref<CameraAttributes> camera_attributes;
 
 	Ref<LightmapGIData> light_data;
@@ -417,6 +431,13 @@ public:
 	// <ELIM> Bounce chroma boost.
 	void set_bounce_saturation(float p_saturation);
 	float get_bounce_saturation() const;
+	// </ELIM>
+	// <ELIM> The probes handed to the next bake sit on a lattice: the bake
+	// builds no tetrahedra or BSP over them and stores the lattice in the
+	// LightmapGIData. A spacing of 0 (the default) is upstream.
+	void set_probe_lattice(const Vector3 &p_origin, float p_spacing);
+	Vector3 get_probe_lattice_origin() const;
+	float get_probe_lattice_spacing() const;
 	// </ELIM>
 
 	void set_bias(float p_bias);

@@ -197,6 +197,9 @@ public:
 	virtual void lightmap_set_shadowmask_mode(RID p_lightmap, RS::ShadowmaskMode p_mode) override {}
 	// <ELIM>
 	virtual void lightmap_set_emitter_arcs(RID p_lightmap, bool p_has_arcs, bool p_enabled) override {}
+	// <ELIM>
+	virtual void lightmap_set_probe_lattice(RID p_lightmap, const Vector3 &p_origin, float p_spacing) override {}
+	// </ELIM>
 	virtual void lightmap_set_sky_visibility_texture(RID p_lightmap, RID p_texture) override {}
 	// </ELIM>
 

@@ -32,6 +32,9 @@
 
 #include "render_scene_buffers.h"
 #include "servers/rendering/rendering_server.h"
+// <ELIM>
+#include "servers/rendering/storage/lightmap_probe_lattice.h"
+// </ELIM>
 
 class RendererLightStorage {
 public:
@@ -181,6 +184,9 @@ public:
 	virtual void lightmap_set_shadowmask_mode(RID p_lightmap, RS::ShadowmaskMode p_mode) = 0;
 	// <ELIM>
 	virtual void lightmap_set_emitter_arcs(RID p_lightmap, bool p_has_arcs, bool p_enabled) = 0;
+	// <ELIM> See RenderingServer::lightmap_set_probe_lattice.
+	virtual void lightmap_set_probe_lattice(RID p_lightmap, const Vector3 &p_origin, float p_spacing) = 0;
+	// </ELIM>
 	virtual void lightmap_set_sky_visibility_texture(RID p_lightmap, RID p_texture) = 0;
 	// </ELIM>
 

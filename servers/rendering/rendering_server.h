@@ -771,6 +771,14 @@ public:
 	// in the first layer's alpha). p_enabled: shade them. Forward+ only; other
 	// renderers treat an arc layout as no shadowmask.
 	virtual void lightmap_set_emitter_arcs(RID p_lightmap, bool p_has_arcs, bool p_enabled) = 0;
+	// <ELIM> The lightmap's probe points sit on a lattice p_spacing apart from
+	// p_origin (probes may be missing from it, and may be kept only every 2nd,
+	// 4th or 8th point). An object is then lit by the probes at the corners of
+	// the lattice cube it is in, and the tetrahedra and BSP of
+	// lightmap_set_probe_capture_data are not used and may be empty. A spacing
+	// of 0 goes back to them.
+	virtual void lightmap_set_probe_lattice(RID p_lightmap, const Vector3 &p_origin, float p_spacing) = 0;
+	// </ELIM>
 	// Per-texel sky visibility (R8 array, one layer per slice); RID() = none. Forward+
 	// drives sky-reflection occlusion from it; other renderers ignore it.
 	virtual void lightmap_set_sky_visibility_texture(RID p_lightmap, RID p_texture) = 0;

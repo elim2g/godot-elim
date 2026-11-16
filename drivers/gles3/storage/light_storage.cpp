@@ -1121,7 +1121,19 @@ void LightStorage::lightmap_set_probe_capture_data(RID p_lightmap, const PackedV
 	lightmap->point_sh = p_point_sh;
 	lightmap->tetrahedra = p_tetrahedra;
 	lightmap->bsp_tree = p_bsp_tree;
+	// <ELIM>
+	lightmap->probe_lattice.rebuild(lightmap->points);
+	// </ELIM>
 }
+
+// <ELIM>
+void LightStorage::lightmap_set_probe_lattice(RID p_lightmap, const Vector3 &p_origin, float p_spacing) {
+	Lightmap *lightmap = lightmap_owner.get_or_null(p_lightmap);
+	ERR_FAIL_NULL(lightmap);
+
+	lightmap->probe_lattice.set(p_origin, p_spacing, lightmap->points);
+}
+// </ELIM>
 
 void LightStorage::lightmap_set_baked_exposure_normalization(RID p_lightmap, float p_exposure) {
 	Lightmap *lightmap = lightmap_owner.get_or_null(p_lightmap);
@@ -1167,6 +1179,15 @@ void LightStorage::lightmap_tap_sh_light(RID p_lightmap, const Vector3 &p_point,
 	for (int i = 0; i < 9; i++) {
 		r_sh[i] = Color(0, 0, 0, 0);
 	}
+
+	// <ELIM> Probes on a lattice are looked up there, not in the tetrahedra.
+	if (lm->probe_lattice.is_set()) {
+		if (lm->point_sh.size() == lm->points.size() * 9) {
+			lm->probe_lattice.tap(lm->point_sh.ptr(), p_point, r_sh);
+		}
+		return;
+	}
+	// </ELIM>
 
 	if (!lm->points.size() || !lm->bsp_tree.size() || !lm->tetrahedra.size()) {
 		return;

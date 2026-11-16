@@ -514,6 +514,9 @@ public:
 	FUNC2(lightmap_set_shadowmask_mode, RID, ShadowmaskMode)
 	// <ELIM>
 	FUNC3(lightmap_set_emitter_arcs, RID, bool, bool)
+	// <ELIM>
+	FUNC3(lightmap_set_probe_lattice, RID, const Vector3 &, float)
+	// </ELIM>
 	FUNC2(lightmap_set_sky_visibility_texture, RID, RID)
 	// </ELIM>
 

@@ -325,6 +325,28 @@ void LightmapGIData::set_sky_visibility_texture(const Ref<TextureLayered> &p_tex
 Ref<TextureLayered> LightmapGIData::get_sky_visibility_texture() const {
 	return sky_visibility_texture;
 }
+
+void LightmapGIData::set_probe_lattice(const Vector3 &p_origin, float p_spacing) {
+	probe_lattice_origin = p_origin;
+	probe_lattice_spacing = MAX(0.0f, p_spacing);
+	RS::get_singleton()->lightmap_set_probe_lattice(lightmap, probe_lattice_origin, probe_lattice_spacing);
+}
+
+void LightmapGIData::set_probe_lattice_origin(const Vector3 &p_origin) {
+	set_probe_lattice(p_origin, probe_lattice_spacing);
+}
+
+Vector3 LightmapGIData::get_probe_lattice_origin() const {
+	return probe_lattice_origin;
+}
+
+void LightmapGIData::set_probe_lattice_spacing(float p_spacing) {
+	set_probe_lattice(probe_lattice_origin, p_spacing);
+}
+
+float LightmapGIData::get_probe_lattice_spacing() const {
+	return probe_lattice_spacing;
+}
 // </ELIM>
 
 Dictionary LightmapGIData::_get_probe_data() const {
@@ -398,6 +420,11 @@ void LightmapGIData::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_emitter_specular_enabled"), &LightmapGIData::is_emitter_specular_enabled);
 	ClassDB::bind_method(D_METHOD("set_sky_visibility_texture", "texture"), &LightmapGIData::set_sky_visibility_texture);
 	ClassDB::bind_method(D_METHOD("get_sky_visibility_texture"), &LightmapGIData::get_sky_visibility_texture);
+	ClassDB::bind_method(D_METHOD("set_probe_lattice", "origin", "spacing"), &LightmapGIData::set_probe_lattice);
+	ClassDB::bind_method(D_METHOD("set_probe_lattice_origin", "origin"), &LightmapGIData::set_probe_lattice_origin);
+	ClassDB::bind_method(D_METHOD("get_probe_lattice_origin"), &LightmapGIData::get_probe_lattice_origin);
+	ClassDB::bind_method(D_METHOD("set_probe_lattice_spacing", "spacing"), &LightmapGIData::set_probe_lattice_spacing);
+	ClassDB::bind_method(D_METHOD("get_probe_lattice_spacing"), &LightmapGIData::get_probe_lattice_spacing);
 	// </ELIM>
 
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "lightmap_textures", PROPERTY_HINT_ARRAY_TYPE, "TextureLayered", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_READ_ONLY), "set_lightmap_textures", "get_lightmap_textures");
@@ -409,6 +436,8 @@ void LightmapGIData::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "emitter_arcs", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL), "set_emitter_arcs", "has_emitter_arcs");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "emitter_specular", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NONE), "set_emitter_specular", "is_emitter_specular_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "sky_visibility_texture", PROPERTY_HINT_RESOURCE_TYPE, "TextureLayered", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL), "set_sky_visibility_texture", "get_sky_visibility_texture");
+	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "probe_lattice_origin", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL), "set_probe_lattice_origin", "get_probe_lattice_origin");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "probe_lattice_spacing", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL), "set_probe_lattice_spacing", "get_probe_lattice_spacing");
 	// </ELIM>
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "_uses_packed_directional", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL), "_set_uses_packed_directional", "_is_using_packed_directional");
 
@@ -1707,7 +1736,14 @@ LightmapGI::BakeError LightmapGI::_bake_finalize_internal(BakeState &p_state, Li
 	}
 
 	// If the probe hash doesn't match, build the BSP tree from scratch.
-	if (bake_probe_hash != gi_data->get_lightprobe_hash()) {
+	// <ELIM> Probes on a lattice get no tetrahedra and no BSP. Reused data that
+	// was a lattice has none either, whatever its hash says.
+	// if (bake_probe_hash != gi_data->get_lightprobe_hash()) {
+	gi_data->set_probe_lattice(probe_lattice_origin, probe_lattice_spacing);
+	if (probe_lattice_spacing > 0.0) {
+		gi_data->set_capture_data(bounds, p_state.interior, Vector<Vector3>(probe_points), Vector<Color>(probe_sh), PackedInt32Array(), PackedInt32Array(), exposure_normalization, bake_probe_hash);
+	} else if (bake_probe_hash != gi_data->get_lightprobe_hash() || gi_data->get_capture_tetrahedra().is_empty()) {
+		// </ELIM>
 		// Obtain solved simplices.
 		if (p_bake_step) {
 			p_bake_step(0.8, RTR("Generating Probe Volumes"), p_bake_userdata, true);
@@ -2275,6 +2311,19 @@ void LightmapGI::set_bounce_saturation(float p_saturation) {
 float LightmapGI::get_bounce_saturation() const {
 	return bounce_saturation;
 }
+
+void LightmapGI::set_probe_lattice(const Vector3 &p_origin, float p_spacing) {
+	probe_lattice_origin = p_origin;
+	probe_lattice_spacing = MAX(0.0f, p_spacing);
+}
+
+Vector3 LightmapGI::get_probe_lattice_origin() const {
+	return probe_lattice_origin;
+}
+
+float LightmapGI::get_probe_lattice_spacing() const {
+	return probe_lattice_spacing;
+}
 // </ELIM>
 
 void LightmapGI::set_bias(float p_bias) {
@@ -2402,6 +2451,11 @@ void LightmapGI::_bind_methods() {
 	// <ELIM> Bounce chroma boost.
 	ClassDB::bind_method(D_METHOD("set_bounce_saturation", "bounce_saturation"), &LightmapGI::set_bounce_saturation);
 	ClassDB::bind_method(D_METHOD("get_bounce_saturation"), &LightmapGI::get_bounce_saturation);
+	// </ELIM>
+	// <ELIM> Probes on a lattice.
+	ClassDB::bind_method(D_METHOD("set_probe_lattice", "origin", "spacing"), &LightmapGI::set_probe_lattice);
+	ClassDB::bind_method(D_METHOD("get_probe_lattice_origin"), &LightmapGI::get_probe_lattice_origin);
+	ClassDB::bind_method(D_METHOD("get_probe_lattice_spacing"), &LightmapGI::get_probe_lattice_spacing);
 	// </ELIM>
 
 	ClassDB::bind_method(D_METHOD("set_generate_probes", "subdivision"), &LightmapGI::set_generate_probes);
