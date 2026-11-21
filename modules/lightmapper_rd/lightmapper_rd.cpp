@@ -1430,6 +1430,26 @@ static bool _dispatch_region_paced(LightmapDispatchPacer &p_pacer, int p_h, int 
 }
 // </ELIM>
 
+// <ELIM> Teardown helper: freeing a null RID prints an error.
+static void _free_if_valid(RenderingDevice *p_rd, const RID &p_rid) {
+	if (p_rid.is_valid()) {
+		p_rd->free_rid(p_rid);
+	}
+}
+
+// A texture_create that fails (out of VRAM, or over the driver's per-resource
+// limit) returns a null RID, and every pass after it runs on nothing. Bail out
+// instead of writing a black lightmap.
+static bool _all_valid(std::initializer_list<RID> p_rids) {
+	for (const RID &rid : p_rids) {
+		if (rid.is_null()) {
+			return false;
+		}
+	}
+	return true;
+}
+// </ELIM>
+
 LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_denoiser, float p_denoiser_strength, int p_denoiser_range, int p_bounces, float p_bounce_indirect_energy, float p_bias, int p_max_texture_size, bool p_bake_sh, bool p_bake_shadowmask, bool p_texture_for_bounces, GenerateProbes p_generate_probes, const Ref<Image> &p_environment_panorama, const Basis &p_environment_transform, BakeStepFunc p_step_function, void *p_bake_userdata, float p_exposure_normalization, float p_supersampling_factor, /* <ELIM> */ float p_bounce_saturation /* </ELIM> */) {
 	int denoiser = GLOBAL_GET("rendering/lightmapping/denoising/denoiser");
 #ifdef TOOLS_ENABLED // <ELIM> OIDN setup is editor-only; runtime bakes force JNLM.
@@ -1589,7 +1609,8 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	RID sky_tex2;
 	// </ELIM>
 
-	// <ELIM> Also frees the emitter-arc textures that were created.
+	// <ELIM> Also frees the emitter-arc textures that were created. Every free is
+	// guarded so a failed allocation can tear down whatever did get created.
 	// #define FREE_TEXTURES
 	// 	rd->free_rid(albedo_array_tex);
 	// 	rd->free_rid(emission_array_tex);
@@ -1604,37 +1625,29 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	// 		rd->free_rid(shadowmask_tex);
 	// 		rd->free_rid(shadowmask_tex2);
 	// 	}
-#define FREE_TEXTURES                      \
-	rd->free_rid(albedo_array_tex);        \
-	rd->free_rid(emission_array_tex);      \
-	rd->free_rid(normal_tex);              \
-	rd->free_rid(position_tex);            \
-	rd->free_rid(unocclude_tex);           \
-	rd->free_rid(light_source_tex);        \
-	rd->free_rid(light_accum_tex2);        \
-	rd->free_rid(light_accum_tex);         \
-	rd->free_rid(light_environment_tex);   \
-	if (p_bake_shadowmask) {               \
-		rd->free_rid(shadowmask_tex);      \
-		rd->free_rid(shadowmask_tex2);     \
-	}                                      \
-	if (arc_a_tex.is_valid()) {            \
-		rd->free_rid(arc_a_tex);           \
-	}                                      \
-	if (arc_b_tex.is_valid()) {            \
-		rd->free_rid(arc_b_tex);           \
-	}                                      \
-	if (arc_out_a_tex.is_valid()) {        \
-		rd->free_rid(arc_out_a_tex);       \
-	}                                      \
-	if (arc_out_b_tex.is_valid()) {        \
-		rd->free_rid(arc_out_b_tex);       \
-	}                                      \
-	if (sky_tex.is_valid()) {              \
-		rd->free_rid(sky_tex);             \
-	}                                      \
-	if (sky_tex2.is_valid()) {             \
-		rd->free_rid(sky_tex2);            \
+#define FREE_TEXTURES                          \
+	_free_if_valid(rd, albedo_array_tex);      \
+	_free_if_valid(rd, emission_array_tex);    \
+	_free_if_valid(rd, normal_tex);            \
+	_free_if_valid(rd, position_tex);          \
+	_free_if_valid(rd, unocclude_tex);         \
+	_free_if_valid(rd, light_source_tex);      \
+	_free_if_valid(rd, light_accum_tex2);      \
+	_free_if_valid(rd, light_accum_tex);       \
+	_free_if_valid(rd, light_environment_tex); \
+	_free_if_valid(rd, shadowmask_tex);        \
+	_free_if_valid(rd, shadowmask_tex2);       \
+	_free_if_valid(rd, arc_a_tex);             \
+	_free_if_valid(rd, arc_b_tex);             \
+	_free_if_valid(rd, arc_out_a_tex);         \
+	_free_if_valid(rd, arc_out_b_tex);         \
+	_free_if_valid(rd, sky_tex);               \
+	_free_if_valid(rd, sky_tex2);
+
+#define FREE_DEVICE           \
+	memdelete(rd);            \
+	if (rcd != nullptr) {     \
+		memdelete(rcd);       \
 	}
 	// </ELIM>
 
@@ -1743,6 +1756,21 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 #endif
 		}
 	}
+
+	// <ELIM>
+	{
+		const bool core_ok = _all_valid({ albedo_array_tex, emission_array_tex, normal_tex, position_tex, unocclude_tex, light_source_tex, light_accum_tex, light_dest_tex, light_environment_tex });
+		const bool shadowmask_ok = !p_bake_shadowmask || _all_valid({ shadowmask_tex, shadowmask_tex2 });
+		const bool arcs_ok = !bake_emitter_arcs || _all_valid({ arc_a_tex, arc_b_tex });
+		const bool sky_ok = !bake_sky_visibility || sky_tex.is_valid();
+		if (!(core_ok && shadowmask_ok && arcs_ok && sky_ok)) {
+			FREE_TEXTURES
+			FREE_DEVICE
+			ERR_PRINT(vformat("Lightmap bake: the GPU could not allocate the %dx%d atlas (%d slice(s)).", atlas_size.width, atlas_size.height, atlas_slices));
+			return BAKE_ERROR_OUT_OF_GPU_MEMORY;
+		}
+	}
+	// </ELIM>
 
 	/* STEP 2: create the acceleration structure for the GPU*/
 
@@ -2033,6 +2061,18 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 
 		raster_depth_buffer = rd->texture_create(tf, RD::TextureView());
 	}
+
+	// <ELIM>
+	if (raster_depth_buffer.is_null()) {
+		rd->free_rid(rasterize_shader);
+		rd->free_rid(sampler);
+		FREE_TEXTURES
+		FREE_BUFFERS
+		FREE_DEVICE
+		ERR_PRINT(vformat("Lightmap bake: the GPU could not allocate the %dx%d raster depth buffer.", atlas_size.width, atlas_size.height));
+		return BAKE_ERROR_OUT_OF_GPU_MEMORY;
+	}
+	// </ELIM>
 
 	rd->submit();
 	rd->sync();
@@ -2892,6 +2932,10 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		// <ELIM> Sky visibility: JNLM only (a [0, 1] field like the shadowmask).
 		if (bake_sky_visibility) {
 			sky_tex2 = rd->texture_create(rd->texture_get_format(sky_tex), RD::TextureView());
+			if (sky_tex2.is_null()) {
+				FREE_ALL_AFTER_PROBES
+				return BAKE_ERROR_OUT_OF_GPU_MEMORY;
+			}
 			SWAP(sky_tex, sky_tex2);
 			BakeError error = _denoise(rd, compute_shader, compute_base_uniform_set, push_constant, sky_tex2, normal_tex, sky_tex, unocclude_tex, p_denoiser_strength, p_denoiser_range, atlas_size, atlas_slices, false, p_step_function, p_bake_userdata);
 			if (unlikely(error != BAKE_OK)) {
@@ -2929,6 +2973,10 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		if (bake_sky_visibility) {
 			if (sky_tex2.is_null()) {
 				sky_tex2 = rd->texture_create(rd->texture_get_format(sky_tex), RD::TextureView());
+				if (sky_tex2.is_null()) {
+					FREE_ALL_AFTER_PROBES
+					return BAKE_ERROR_OUT_OF_GPU_MEMORY;
+				}
 			}
 			SWAP(sky_tex, sky_tex2);
 			error = _dilate(rd, compute_shader, compute_base_uniform_set, push_constant, sky_tex2, sky_tex, atlas_size, atlas_slices);
@@ -2947,6 +2995,10 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 			arc_tf.format = RD::DATA_FORMAT_R8G8B8A8_UNORM; // As shipped
 			arc_out_a_tex = rd->texture_create(arc_tf, RD::TextureView());
 			arc_out_b_tex = rd->texture_create(arc_tf, RD::TextureView());
+			if (!_all_valid({ arc_out_a_tex, arc_out_b_tex })) {
+				FREE_ALL_AFTER_PROBES
+				return BAKE_ERROR_OUT_OF_GPU_MEMORY;
+			}
 			error = _pack_emitter_arcs(rd, compute_shader, compute_base_uniform_set, push_constant, arc_a_tex, arc_b_tex, p_bake_shadowmask ? shadowmask_tex : arc_a_tex, arc_out_a_tex, arc_out_b_tex, atlas_size, atlas_slices);
 			if (unlikely(error != BAKE_OK)) {
 				FREE_ALL_AFTER_PROBES

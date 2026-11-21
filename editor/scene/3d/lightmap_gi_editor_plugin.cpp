@@ -119,6 +119,11 @@ void LightmapGIEditorPlugin::_bake_select_file(const String &p_file) {
 			case LightmapGI::BAKE_ERROR_ATLAS_TOO_SMALL: {
 				EditorNode::get_singleton()->show_warning(TTR("Failed fitting a lightmap image into an atlas. This should never happen and should be reported."));
 			} break;
+			// <ELIM>
+			case LightmapGI::BAKE_ERROR_OUT_OF_GPU_MEMORY: {
+				EditorNode::get_singleton()->show_warning(TTR("The GPU could not allocate the lightmap atlas textures.\nLower the maximum texture size or the texel density."));
+			} break;
+			// </ELIM>
 			default: {
 			} break;
 		}

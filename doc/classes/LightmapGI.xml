@@ -160,6 +160,9 @@
 		<constant name="BAKE_ERROR_ATLAS_TOO_SMALL" value="11" enum="BakeError">
 			Lightmap baking failed as the lightmap was unable to fit into an atlas.
 		</constant>
+		<constant name="BAKE_ERROR_OUT_OF_GPU_MEMORY" value="12" enum="BakeError">
+			Lightmap baking failed as the GPU could not allocate the atlas textures. Lower [member max_texture_size] or the texel density.
+		</constant>
 		<constant name="ENVIRONMENT_MODE_DISABLED" value="0" enum="EnvironmentMode">
 			Ignore environment lighting when baking lightmaps.
 		</constant>
