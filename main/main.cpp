@@ -30,6 +30,9 @@
 
 #include "main.h"
 
+// <ELIM> TURNT self-installing update
+#include "main/turnt_update_applier.h"
+// </ELIM>
 #include "core/config/project_settings.h"
 #include "core/core_globals.h"
 #include "core/crypto/crypto.h"
@@ -1022,6 +1025,18 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 	register_core_types();
 	register_core_driver_types();
+
+	// <ELIM> TURNT self-installing update: an update applier run, or a boot that finishes an interrupted update, ends here.
+	if (turnt_update_run(argc, argv)) {
+		unregister_core_driver_types();
+		unregister_core_extensions();
+		memdelete(engine);
+		unregister_core_types();
+		OS::get_singleton()->benchmark_end_measure("Startup", "Main::Setup");
+		OS::get_singleton()->finalize_core();
+		return ERR_HELP;
+	}
+	// </ELIM>
 
 	MAIN_PRINT("Main: Initialize Globals");
 

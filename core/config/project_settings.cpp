@@ -30,6 +30,9 @@
 
 #include "project_settings.h"
 
+// <ELIM> TURNT hotfix pack
+#include "core/config/turnt_hotfix.h"
+// </ELIM>
 #include "core/core_bind.h" // For Compression enum.
 #include "core/input/input_map.h"
 #include "core/io/config_file.h"
@@ -740,6 +743,14 @@ Error ProjectSettings::_setup(const String &p_path, const String &p_main_pack, b
 		// If we opened our package, try and load our project.
 		if (found) {
 			Error err = _load_settings_text_or_binary("res://project.godot", "res://project.binary");
+			// <ELIM> TURNT hotfix pack: mounted over the main pack before anything else reads from it.
+			if (err == OK) {
+				if (turnt_hotfix_mount()) {
+					err = _load_settings_text_or_binary("res://project.godot", "res://project.binary");
+				}
+				turnt_hotfix_publish_state();
+			}
+			// </ELIM>
 #ifdef OVERRIDE_ENABLED
 			if (err == OK && !p_ignore_override) {
 				// Load overrides from the PCK and the executable location.
