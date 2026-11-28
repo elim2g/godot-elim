@@ -41,10 +41,15 @@ const uint32_t FILE_RETRY_INTERVAL_USEC = 100000;
 const int FILE_RETRY_ATTEMPTS = 50;
 // A swapped build that started this many boots without confirming is rolled back.
 const int MAX_UNCONFIRMED_BOOTS = 2;
+// What an installed file is given: rwxr-xr-x when the release marks it
+// executable, rw-r--r-- when it does not.
+const int64_t MODE_EXECUTABLE = 0755;
+const int64_t MODE_PLAIN = 0644;
 
 struct UpdateFile {
 	String path;
 	String sha256;
+	bool executable = false;
 	bool had_old = false;
 };
 
@@ -102,6 +107,7 @@ bool read_files(const Array &p_array, Vector<UpdateFile> &r_files) {
 		UpdateFile file;
 		file.path = entry.get("path", "");
 		file.sha256 = String(entry.get("sha256", "")).to_lower();
+		file.executable = entry.get("executable", false);
 		file.had_old = entry.get("hadOld", false);
 		if (!is_safe_relative_path(file.path) || file.sha256.length() != 64) {
 			return false;
@@ -193,6 +199,7 @@ bool Applier::write_journal() const {
 		Dictionary entry;
 		entry["path"] = file.path;
 		entry["sha256"] = file.sha256;
+		entry["executable"] = file.executable;
 		entry["hadOld"] = file.had_old;
 		files.push_back(entry);
 	}
@@ -277,9 +284,14 @@ bool Applier::prepare() {
 		}
 
 #ifdef UNIX_ENABLED
-		// Keeps the executable bit of the file being replaced.
-		const String mode_source = file.had_old ? installed : staged;
-		FileAccess::set_unix_permissions(incoming, FileAccess::get_unix_permissions(mode_source));
+		// The mode is the release's to say, not the replaced file's: a file can
+		// gain or lose its execute bit between two builds. A disk that keeps no
+		// modes (exFAT, NTFS) refuses, and its files run or not by how it is
+		// mounted, so that is not a reason to stop.
+		const int64_t mode = file.executable ? MODE_EXECUTABLE : MODE_PLAIN;
+		if (FileAccess::set_unix_permissions(incoming, BitField<FileAccess::UnixPermissionFlags>(mode)) != OK) {
+			log(vformat("could not set the mode of %s", file.path));
+		}
 #endif
 	}
 	return true;
