@@ -1336,6 +1336,11 @@ void EditorNode::_fs_changed() {
 						err = platform->export_project(export_preset, export_defer.debug, export_path);
 					}
 				}
+				// <ELIM> An export that raised an error message (e.g. a sound bank that fails the bake) fails the command line
+				if (err == OK && platform->get_worst_message_type() >= EditorExportPlatform::EXPORT_MESSAGE_ERROR) {
+					err = FAILED;
+				}
+				// </ELIM>
 				if (err != OK) {
 					export_error = vformat("Project export for preset \"%s\" failed.", preset_name);
 				} else if (platform->get_worst_message_type() >= EditorExportPlatform::EXPORT_MESSAGE_WARNING) {
