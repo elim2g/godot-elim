@@ -140,6 +140,9 @@ struct SurfaceLightIsland {
 	float area = 0.0f;
 	Color color;
 	float energy = 0.0f;
+	// <ELIM>
+	float max_brightness = 0.0f;
+	// </ELIM>
 	int32_t group = -1; // Emitter fixture, see the grouping pass.
 	LocalVector<SurfaceLightTri> tris;
 };
@@ -809,6 +812,9 @@ void LightmapSurfaceLights::collect(const Vector<SurfaceLightMeshInput> &p_input
 			const Ref<BaseMaterial3D> bm = eff_mat;
 			const Color island_color = bm->get_emission().srgb_to_linear();
 			const float island_energy = bm->get_emission_energy_multiplier();
+			// <ELIM> Brightness cap (the map tools' "Max brightness"); 0 = uncapped.
+			const float island_max_brightness = MAX(0.0f, (float)bm->get_meta(SNAME("tnt_light_cap"), 0.0f));
+			// </ELIM>
 
 			// Collect this surface's emitter triangles in the input frame. Drop
 			// degenerate slivers up front so they can't seed spurious edges.
@@ -873,6 +879,9 @@ void LightmapSurfaceLights::collect(const Vector<SurfaceLightMeshInput> &p_input
 					islands.push_back(SurfaceLightIsland());
 					islands[ii].color = island_color;
 					islands[ii].energy = island_energy;
+					// <ELIM>
+					islands[ii].max_brightness = island_max_brightness;
+					// </ELIM>
 					root_to_island.insert(root, ii);
 				} else {
 					ii = it->value;
@@ -911,7 +920,11 @@ void LightmapSurfaceLights::collect(const Vector<SurfaceLightMeshInput> &p_input
 						continue;
 					}
 					const SurfaceLightIsland &other = islands[it->value];
-					if (other.color != islands[ii].color || other.energy != islands[ii].energy) {
+					// <ELIM> A fixture emits alike, cap included.
+					// if (other.color != islands[ii].color || other.energy != islands[ii].energy) {
+					const bool emits_alike = other.color == islands[ii].color && other.energy == islands[ii].energy && other.max_brightness == islands[ii].max_brightness;
+					// </ELIM>
+					if (!emits_alike) {
 						continue;
 					}
 					const int32_t ra = _surface_light_uf_find(group_parent.ptr(), (int32_t)ii);
@@ -966,6 +979,9 @@ void LightmapSurfaceLights::collect(const Vector<SurfaceLightMeshInput> &p_input
 		light.area = isl.area;
 		light.color = isl.color;
 		light.energy = isl.energy;
+		// <ELIM>
+		light.max_brightness = isl.max_brightness;
+		// </ELIM>
 		light.component = (int32_t)ci;
 		light.group = isl.group;
 		// <ELIM> Occluded = the fraction of the island's area pressed against solid.
@@ -1176,7 +1192,10 @@ int LightmapSurfaceLights::add_to_lightmapper(const Ref<Lightmapper> &p_lightmap
 		const float e_eff = sl.energy * SURFACE_LIGHT_ENERGY_SCALE * sl.radiance_scale;
 		const float peak = e_eff * MAX(sl.color.r, MAX(sl.color.g, sl.color.b));
 		const float range = CLAMP(Math::sqrt(MAX(0.0f, peak * sl.area / SURFACE_LIGHT_CUTOFF)), 1.0f, SURFACE_LIGHT_RANGE_MAX) + sl.bounding_radius;
-		p_lightmapper->add_area_poly_light(vformat("surface_light_island_%d", i), true, sl.pos, sl.normal, sl.color, e_eff, 1.0f, sl.area, range, sl.poly_verts, (uint32_t)MAX(sl.group, 0));
+		// <ELIM> Brightness cap.
+		// p_lightmapper->add_area_poly_light(vformat("surface_light_island_%d", i), true, sl.pos, sl.normal, sl.color, e_eff, 1.0f, sl.area, range, sl.poly_verts, (uint32_t)MAX(sl.group, 0));
+		p_lightmapper->add_area_poly_light(vformat("surface_light_island_%d", i), true, sl.pos, sl.normal, sl.color, e_eff, 1.0f, sl.area, range, sl.poly_verts, (uint32_t)MAX(sl.group, 0), sl.max_brightness);
+		// </ELIM>
 		emitted_islands++;
 	}
 	if (emitted_islands > 0) {

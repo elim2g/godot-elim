@@ -149,14 +149,41 @@ void LightmapperRD::add_spot_light(const String &p_name, bool p_static, const Ve
 	light_metadata.push_back(md);
 }
 
+// <ELIM> The cap class for lights of colour p_color capped at p_max_brightness:
+// one class per distinct (colour, cap), so a class's removed luminance converts
+// back to RGB exactly. Past LIGHT_CAP_MAX_CLASSES a light stays uncapped and is
+// counted for the bake's warning.
+uint32_t LightmapperRD::_light_cap_class(const Color &p_color, float p_max_brightness) {
+	for (uint32_t c = 0; c < light_cap_classes.size(); c++) {
+		if (light_cap_classes[c].max_brightness == p_max_brightness && light_cap_classes[c].color == p_color) {
+			return c;
+		}
+	}
+	const float luma = 0.2126f * p_color.r + 0.7152f * p_color.g + 0.0722f * p_color.b;
+	if (luma <= 0.0f) {
+		return LIGHT_CAP_NONE;
+	}
+	if ((int)light_cap_classes.size() >= LIGHT_CAP_MAX_CLASSES) {
+		light_cap_dropped_lights++;
+		return LIGHT_CAP_NONE;
+	}
+	LightCapClass cap;
+	cap.color = p_color;
+	cap.max_brightness = p_max_brightness;
+	light_cap_classes.push_back(cap);
+	return light_cap_classes.size() - 1;
+}
+// </ELIM>
+
 // <ELIM> Analytic polygonal surface light: one light per emissive island, its
 // triangles (flat v0,v1,v2 triples, winding-normalized and bias-offset by the
 // caller, w unused) in the poly_verts SSBO. Reuses the punctual Light struct:
 // `attenuation` = island area, `size` = bounding radius, `pad` = first vec4 index
 // into the polygon buffer, `cos_spot_angle` = bit-cast triangle count,
 // `inv_spot_attenuation` = bit-cast fixture id. The polygon reference travels in
-// the struct, so lights.sort() is safe.
-void LightmapperRD::add_area_poly_light(const String &p_name, bool p_static, const Vector3 &p_position, const Vector3 &p_normal, const Color &p_color, float p_energy, float p_indirect_energy, float p_area, float p_range, const PackedVector3Array &p_poly_verts, uint32_t p_group) {
+// the struct, so lights.sort() is safe. A capped light carries its cap class,
+// bit-cast, in `shadow_blur`; an uncapped one keeps 1.0 there.
+void LightmapperRD::add_area_poly_light(const String &p_name, bool p_static, const Vector3 &p_position, const Vector3 &p_normal, const Color &p_color, float p_energy, float p_indirect_energy, float p_area, float p_range, const PackedVector3Array &p_poly_verts, uint32_t p_group, float p_max_brightness) {
 	const int tri_count = p_poly_verts.size() / 3;
 	ERR_FAIL_COND_MSG(tri_count < 1 || p_poly_verts.size() % 3 != 0, vformat("Area poly light '%s' needs a non-empty multiple-of-3 vertex list (got %d).", p_name, p_poly_verts.size()));
 
@@ -190,6 +217,12 @@ void LightmapperRD::add_area_poly_light(const String &p_name, bool p_static, con
 	l.indirect_energy = p_indirect_energy;
 	l.static_bake = p_static;
 	l.shadow_blur = 1.0f;
+	if (p_max_brightness > 0.0f) {
+		const uint32_t cap_class = _light_cap_class(p_color, p_max_brightness);
+		if (cap_class != LIGHT_CAP_NONE) {
+			memcpy(&l.shadow_blur, &cap_class, sizeof(uint32_t));
+		}
+	}
 
 	l.pad = poly_verts_data.size() / 4;
 	uint32_t tc_bits = (uint32_t)tri_count;
@@ -1528,6 +1561,18 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	// Sky visibility comes from the first bounce, so it needs bounces; it rides the
 	// same request as the arcs.
 	const bool bake_sky_visibility = p_bake_shadowmask && p_bounces > 0;
+	// Brightness caps work on one lightmap layer per slice; SH spreads light over four.
+	bool bake_light_cap = !light_cap_classes.is_empty();
+	if (bake_light_cap && p_bake_sh) {
+		WARN_PRINT("Lightmap bake: light-surface brightness caps are not supported on directional (SH) lightmaps; baking uncapped.");
+		bake_light_cap = false;
+	}
+	if (light_cap_dropped_lights > 0) {
+		WARN_PRINT(vformat("Lightmap bake: more than %d distinct light-surface brightness caps (cap and colour); %d surface light(s) bake uncapped.", LIGHT_CAP_MAX_CLASSES, light_cap_dropped_lights));
+	}
+	if (bake_light_cap) {
+		print_line(vformat("Lightmap bake: %d light-surface brightness cap class(es).", (int)light_cap_classes.size()));
+	}
 	if (p_bake_shadowmask) {
 		bool found = false;
 		for (int i = 0; i < lights.size(); i++) {
@@ -1607,6 +1652,8 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	// Sky visibility, and its denoise/dilate partner (created when first needed).
 	RID sky_tex;
 	RID sky_tex2;
+	// Each capped light-surface class's luminance across light batches.
+	RID light_cap_tex;
 	// </ELIM>
 
 	// <ELIM> Also frees the emitter-arc textures that were created. Every free is
@@ -1642,7 +1689,8 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	_free_if_valid(rd, arc_out_a_tex);         \
 	_free_if_valid(rd, arc_out_b_tex);         \
 	_free_if_valid(rd, sky_tex);               \
-	_free_if_valid(rd, sky_tex2);
+	_free_if_valid(rd, sky_tex2);              \
+	_free_if_valid(rd, light_cap_tex);
 
 #define FREE_DEVICE           \
 	memdelete(rd);            \
@@ -1712,6 +1760,12 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 			sky_tex = rd->texture_create(tf, RD::TextureView());
 			rd->texture_clear(sky_tex, Color(0, 0, 0, 0), 0, 1, 0, atlas_slices);
 		}
+
+		if (bake_light_cap) {
+			tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+			light_cap_tex = rd->texture_create(tf, RD::TextureView());
+			rd->texture_clear(light_cap_tex, Color(0, 0, 0, 0), 0, 1, 0, atlas_slices);
+		}
 		// </ELIM>
 
 		// lightmap
@@ -1763,7 +1817,8 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		const bool shadowmask_ok = !p_bake_shadowmask || _all_valid({ shadowmask_tex, shadowmask_tex2 });
 		const bool arcs_ok = !bake_emitter_arcs || _all_valid({ arc_a_tex, arc_b_tex });
 		const bool sky_ok = !bake_sky_visibility || sky_tex.is_valid();
-		if (!(core_ok && shadowmask_ok && arcs_ok && sky_ok)) {
+		const bool cap_ok = !bake_light_cap || light_cap_tex.is_valid();
+		if (!(core_ok && shadowmask_ok && arcs_ok && sky_ok && cap_ok)) {
 			FREE_TEXTURES
 			FREE_DEVICE
 			ERR_PRINT(vformat("Lightmap bake: the GPU could not allocate the %dx%d atlas (%d slice(s)).", atlas_size.width, atlas_size.height, atlas_slices));
@@ -1893,6 +1948,20 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	// Same number of rays for transparency regardless of quality (it's more of a retry rather than shooting new ones).
 	bake_parameters.transparency_rays = GLOBAL_GET("rendering/lightmapping/bake_performance/max_transparency_rays");
 	bake_parameters.supersampling_factor = p_supersampling_factor;
+	// <ELIM>
+	if (bake_light_cap) {
+		for (uint32_t c = 0; c < light_cap_classes.size(); c++) {
+			const LightCapClass &cap = light_cap_classes[c];
+			const float luma = 0.2126f * cap.color.r + 0.7152f * cap.color.g + 0.0722f * cap.color.b;
+			bake_parameters.light_cap[c][0] = cap.color.r / luma;
+			bake_parameters.light_cap[c][1] = cap.color.g / luma;
+			bake_parameters.light_cap[c][2] = cap.color.b / luma;
+			bake_parameters.light_cap[c][3] = cap.max_brightness;
+		}
+		bake_parameters.light_cap_knee = LIGHT_CAP_KNEE;
+		bake_parameters.light_cap_count = light_cap_classes.size();
+	}
+	// </ELIM>
 
 	bake_parameters_buffer = rd->uniform_buffer_create(sizeof(BakeParameters));
 	rd->buffer_update(bake_parameters_buffer, 0, sizeof(BakeParameters), &bake_parameters);
@@ -2121,6 +2190,9 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	}
 
 	// <ELIM>
+	if (bake_light_cap) {
+		defines += "\n#define USE_LIGHT_CAP\n";
+	}
 	if (bake_emitter_arcs) {
 		defines += "\n#define USE_EMITTER_ARCS\n";
 	}
@@ -2347,6 +2419,13 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 				u.binding = 7;
 				u.clear_ids();
 				u.append_id(arc_b_tex);
+				uniforms.push_back(u);
+			}
+			if (bake_light_cap) {
+				RD::Uniform u;
+				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+				u.binding = 8;
+				u.append_id(light_cap_tex);
 				uniforms.push_back(u);
 			}
 			// </ELIM>

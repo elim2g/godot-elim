@@ -24,6 +24,12 @@ layout(set = 0, binding = 0) uniform BakeParameters {
 	// 16-byte multiple the C++ side spells out explicitly. 1.0 = upstream-identical.
 	float bounce_saturation;
 	// </ELIM>
+	// <ELIM> Light-surface brightness caps, one per capped emitter class: rgb = the
+	// class colour over its luminance, a = the cap. Only read under USE_LIGHT_CAP.
+	vec4 light_cap[4];
+	float light_cap_knee; // The knee as a fraction of the cap.
+	uint light_cap_count;
+	// </ELIM>
 }
 bake_params;
 
@@ -89,7 +95,8 @@ triangle_indices;
 // Lightmapper::LIGHT_TYPE_AREA_POLY. For this type: direction = island normal,
 // attenuation = island area, size = bounding radius, pad = first vec4 index into
 // poly_verts, cos_spot_angle = bit-cast triangle count, inv_spot_attenuation =
-// bit-cast fixture id.
+// bit-cast fixture id, shadow_blur = bit-cast brightness-cap class (0xFFFFFFFF:
+// uncapped).
 #define LIGHT_TYPE_AREA_POLY 3
 // </ELIM>
 

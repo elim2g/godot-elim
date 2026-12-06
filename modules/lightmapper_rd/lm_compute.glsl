@@ -108,6 +108,13 @@ layout(set = 1, binding = 4) uniform texture2DArray source_shadowmask;
 #endif
 // </ELIM>
 
+// <ELIM> Light-surface brightness caps: each capped class's luminance per texel,
+// read-modify-written across light batches like the shadowmask.
+#if defined(MODE_DIRECT_LIGHT) && defined(USE_LIGHT_CAP)
+layout(rgba16f, set = 1, binding = 8) uniform restrict image2DArray light_cap_luma;
+#endif
+// </ELIM>
+
 // <ELIM> Emitter-arc log encoding, shared by the direct pass and the pack pass.
 #if (defined(MODE_DIRECT_LIGHT) && defined(USE_EMITTER_ARCS)) || defined(MODE_PACK_EMITTER_ARCS)
 const float ARC_LOG_MIN = -10.0;
@@ -843,6 +850,24 @@ bool area_light_arc(uint p_light, vec3 p_position, vec3 p_normal, out vec3 r_a, 
 #endif
 // </ELIM>
 
+// <ELIM> Brightness cap: identity below the knee, then an exponential shoulder
+// that keeps the slope continuous at the knee and approaches p_max, so a capped
+// hot spot keeps its gradient instead of flattening into a plateau.
+#if defined(MODE_DIRECT_LIGHT) && defined(USE_LIGHT_CAP)
+float light_cap_curve(float p_y, float p_max) {
+	const float knee = p_max * bake_params.light_cap_knee;
+	if (p_y <= knee) {
+		return p_y;
+	}
+	const float span = p_max - knee;
+	if (span <= 0.0) {
+		return min(p_y, p_max);
+	}
+	return knee + span * (1.0 - exp(-(p_y - knee) / span));
+}
+#endif
+// </ELIM>
+
 void trace_direct_light(vec3 p_position, vec3 p_normal, uint p_light_index, bool p_soft_shadowing, out vec3 r_light, out vec3 r_light_dir, inout uint r_noise, float p_texel_size, out float r_shadow) {
 	const float EPSILON = 0.00001;
 
@@ -1442,6 +1467,11 @@ void main() {
 
 	vec3 light_for_texture = vec3(0.0);
 	vec3 light_for_bounces = vec3(0.0);
+	// <ELIM> This batch's luminance per capped light-surface class.
+#if defined(USE_LIGHT_CAP) && !defined(USE_SH_LIGHTMAPS)
+	vec4 cap_luma = vec4(0.0);
+#endif
+	// </ELIM>
 
 #ifdef USE_SHADOWMASK
 	float shadowmask_value = 0.0f;
@@ -1527,6 +1557,17 @@ void main() {
 
 		light_for_bounces += light * lights.data[i].indirect_energy;
 
+		// <ELIM>
+#if defined(USE_LIGHT_CAP) && !defined(USE_SH_LIGHTMAPS)
+		if (lights.data[i].static_bake && lights.data[i].type == LIGHT_TYPE_AREA_POLY) {
+			const uint cap_class = floatBitsToUint(lights.data[i].shadow_blur);
+			if (cap_class < 4u) {
+				cap_luma[cap_class] += dot(light, vec3(0.2126, 0.7152, 0.0722));
+			}
+		}
+#endif
+		// </ELIM>
+
 #ifdef USE_SHADOWMASK
 		if (lights.data[i].type == LIGHT_TYPE_DIRECTIONAL && i == bake_params.shadowmask_light_idx) {
 			shadowmask_value = max(shadowmask_value, shadow);
@@ -1559,6 +1600,41 @@ void main() {
 	// <ELIM>
 #ifdef USE_EMITTER_ARCS
 	arc_close_run(arc_run_sum, arc_run_light, arc_run_dir, arc_best_luma, arc_second_luma, arc_best_light, arc_best_dir);
+#endif
+	// </ELIM>
+
+	// <ELIM> Brightness caps, once a texel has every light: each capped class's
+	// summed luminance goes through light_cap_curve, and what the curve removes
+	// comes off the texture and the bounce source alike (a surface light's
+	// indirect energy is 1), before the bounce pass reads it. One colour per class
+	// turns the removed luminance back into RGB.
+#if defined(USE_LIGHT_CAP) && !defined(USE_SH_LIGHTMAPS)
+	{
+		const ivec3 cap_pos = ivec3(atlas_pos, params.atlas_slice);
+		if (!first_light_batch) {
+			cap_luma += imageLoad(light_cap_luma, cap_pos);
+		}
+		if (params.light_to < bake_params.light_count) {
+			imageStore(light_cap_luma, cap_pos, cap_luma);
+		} else {
+			vec3 excess = vec3(0.0);
+			for (uint c = 0u; c < bake_params.light_cap_count; c++) {
+				const vec4 cap = bake_params.light_cap[c];
+				excess += (cap_luma[c] - light_cap_curve(cap_luma[c], cap.a)) * cap.rgb;
+			}
+			// Never below zero: a tint from a translucent occluder can make one
+			// channel of the class light smaller than its colour predicts.
+			const float to_stored = max(bake_params.exposure_normalization, 1e-6);
+			vec3 prev_tex = vec3(0.0);
+			vec3 prev_bounces = vec3(0.0);
+			if (!first_light_batch) {
+				prev_tex = imageLoad(accum_light, cap_pos).rgb;
+				prev_bounces = imageLoad(dest_light, cap_pos).rgb;
+			}
+			light_for_texture = max(light_for_texture - excess, -prev_tex / to_stored);
+			light_for_bounces = max(light_for_bounces - excess, -prev_bounces / to_stored);
+		}
+	}
 #endif
 	// </ELIM>
 

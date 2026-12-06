@@ -23,6 +23,9 @@ struct SurfaceLightIslandLight {
 	float area = 0.0f; // True island (member-triangle) area.
 	Color color;
 	float energy = 0.0f;
+	// <ELIM> Brightness cap from the material's "tnt_light_cap" meta; 0 = uncapped.
+	float max_brightness = 0.0f;
+	// </ELIM>
 	// Island index. The bake ignores it; the debug hook returns it so a
 	// visualizer can colour footprints by island.
 	int32_t component = -1;
