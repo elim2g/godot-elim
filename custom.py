@@ -16,6 +16,12 @@ module_gridmap_enabled = "no"
 # world. Godot Physics stays: it is the default for projects that set none.
 module_jolt_physics_enabled = "no"
 
+# override.cfg. One beside the exported game can replace any project setting and
+# autoload any script: slow motion and injected code with nothing in the demo to
+# show for it. The client also sets disable_project_settings_override.template,
+# which covers a template built without this.
+disable_overrides = "yes"
+
 # BC6H encoders. Both modules are editor-only by default, so an export template
 # has no Image.COMPRESS_BPTC backend at all: the in-game map editor's bake hits
 # ERR_UNAVAILABLE and ships an uncompressed RGBH atlas ~6x larger than an editor
