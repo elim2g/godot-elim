@@ -975,7 +975,16 @@ Ref<Image> LightmapGI::_downsample_slice(const Ref<Image> &p_slice) const {
 		return p_slice;
 	}
 	Ref<Image> slice = p_slice->duplicate();
+	// One bilinear tap covers 2x2 texels, so larger factors need the mipmaps:
+	// resize() reads the ones the image has, and it has none of its own.
+	const bool needs_mipmaps = supersampling_factor > 2.0f;
+	if (needs_mipmaps) {
+		slice->generate_mipmaps();
+	}
 	slice->resize(slice->get_width() / supersampling_factor, slice->get_height() / supersampling_factor, Image::INTERPOLATE_TRILINEAR);
+	if (needs_mipmaps) {
+		slice->clear_mipmaps();
+	}
 	return slice;
 }
 // </ELIM>
@@ -1050,9 +1059,12 @@ LightmapGI::BakeError LightmapGI::_save_and_reimport_atlas_textures(const Ref<Li
 
 		config->save(config_path);
 
-		if (supersampling_enabled) {
-			texture_image->resize(texture_image->get_width() / supersampling_factor, texture_image->get_height() / supersampling_factor, Image::INTERPOLATE_TRILINEAR);
-		}
+		// <ELIM>
+		// if (supersampling_enabled) {
+		// 	texture_image->resize(texture_image->get_width() / supersampling_factor, texture_image->get_height() / supersampling_factor, Image::INTERPOLATE_TRILINEAR);
+		// }
+		texture_image = _downsample_slice(texture_image);
+		// </ELIM>
 
 		// Save the file.
 		Error save_err;
@@ -1185,7 +1197,16 @@ LightmapGI::BakeError LightmapGI::_bake_prepare_internal(Node *p_from_node, Stri
 				}
 				TypedArray<Image> images = RS::get_singleton()->bake_render_uv2(mf.mesh->get_rid(), overrides, lightmap_size);
 
-				ERR_FAIL_COND_V(images.is_empty(), BAKE_ERROR_CANT_CREATE_IMAGE);
+				// <ELIM> With a real GPU the size was checked above, so what is left is
+				// its memory: for the render targets, or for reading them back.
+				// ERR_FAIL_COND_V(images.is_empty(), BAKE_ERROR_CANT_CREATE_IMAGE);
+				ERR_FAIL_COND_V(RS::get_singleton()->get_rendering_device() == nullptr && images.is_empty(), BAKE_ERROR_CANT_CREATE_IMAGE);
+				ERR_FAIL_COND_V(images.is_empty(), BAKE_ERROR_OUT_OF_GPU_MEMORY);
+				for (int image_i = 0; image_i < images.size(); image_i++) {
+					const Ref<Image> image = images[image_i];
+					ERR_FAIL_COND_V(image.is_null() || image->is_empty(), BAKE_ERROR_OUT_OF_GPU_MEMORY);
+				}
+				// </ELIM>
 
 				Ref<Image> albedo = images[RS::BAKE_CHANNEL_ALBEDO_ALPHA];
 				Ref<Image> orm = images[RS::BAKE_CHANNEL_ORM];
@@ -1589,7 +1610,7 @@ void LightmapGI::_bake_gpu_internal(BakeState &p_state, Lightmapper::BakeStepFun
 	p_state.gpu_err = p_state.lightmapper->bake(Lightmapper::BakeQuality(p_state.quality), p_state.use_denoiser, p_state.denoiser_strength, p_state.denoiser_range, p_state.bounces,
 			p_state.bounce_indirect_energy, p_state.bias, p_state.max_texture_size, p_state.directional, p_state.shadowmask_mode != LightmapGIData::SHADOWMASK_MODE_NONE, p_state.use_texture_for_bounces,
 			Lightmapper::GenerateProbes(p_state.gen_probes), p_state.environment_image, p_state.environment_transform, _lightmap_bake_step_function, &bsud, p_state.exposure_normalization, p_state.supersampling_factor,
-			p_state.bounce_saturation);
+			p_state.bounce_saturation, p_state.jitter_passes);
 }
 
 void LightmapGI::_snapshot_bake_params(BakeState &r_state) const {
@@ -1600,6 +1621,7 @@ void LightmapGI::_snapshot_bake_params(BakeState &r_state) const {
 	r_state.bounces = bounces;
 	r_state.bounce_indirect_energy = bounce_indirect_energy;
 	r_state.bounce_saturation = bounce_saturation;
+	r_state.jitter_passes = jitter_passes;
 	r_state.bias = bias;
 	r_state.max_texture_size = max_texture_size;
 	r_state.supersampling_factor = supersampling_enabled ? supersampling_factor : 1.0f;
@@ -2316,6 +2338,14 @@ float LightmapGI::get_bounce_saturation() const {
 	return bounce_saturation;
 }
 
+void LightmapGI::set_jitter_passes(int p_passes) {
+	jitter_passes = CLAMP(p_passes, 1, Lightmapper::MAX_JITTER_PASSES);
+}
+
+int LightmapGI::get_jitter_passes() const {
+	return jitter_passes;
+}
+
 void LightmapGI::set_probe_lattice(const Vector3 &p_origin, float p_spacing) {
 	probe_lattice_origin = p_origin;
 	probe_lattice_spacing = MAX(0.0f, p_spacing);
@@ -2455,6 +2485,8 @@ void LightmapGI::_bind_methods() {
 	// <ELIM> Bounce chroma boost.
 	ClassDB::bind_method(D_METHOD("set_bounce_saturation", "bounce_saturation"), &LightmapGI::set_bounce_saturation);
 	ClassDB::bind_method(D_METHOD("get_bounce_saturation"), &LightmapGI::get_bounce_saturation);
+	ClassDB::bind_method(D_METHOD("set_jitter_passes", "passes"), &LightmapGI::set_jitter_passes);
+	ClassDB::bind_method(D_METHOD("get_jitter_passes"), &LightmapGI::get_jitter_passes);
 	// </ELIM>
 	// <ELIM> Probes on a lattice.
 	ClassDB::bind_method(D_METHOD("set_probe_lattice", "origin", "spacing"), &LightmapGI::set_probe_lattice);
@@ -2536,6 +2568,7 @@ void LightmapGI::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "bounce_indirect_energy", PROPERTY_HINT_RANGE, "0,2,0.01"), "set_bounce_indirect_energy", "get_bounce_indirect_energy");
 	// <ELIM> Bounce chroma boost.
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "bounce_saturation", PROPERTY_HINT_RANGE, "0,8,0.01"), "set_bounce_saturation", "get_bounce_saturation");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "jitter_passes", PROPERTY_HINT_RANGE, "1,64,1"), "set_jitter_passes", "get_jitter_passes");
 	// </ELIM>
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "directional"), "set_directional", "is_directional");
 	// <ELIM> Expose ONLY.

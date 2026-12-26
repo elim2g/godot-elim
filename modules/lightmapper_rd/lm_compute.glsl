@@ -9,6 +9,7 @@ denoise = "#define MODE_DENOISE";
 pack_coeffs = "#define MODE_PACK_L1_COEFFS";
 // <ELIM> Emitter-arc layers: compose and dilate.
 pack_arcs = "#define MODE_PACK_EMITTER_ARCS";
+decode_mask = "#define MODE_DECODE_MASK";
 // </ELIM>
 
 #[compute]
@@ -78,16 +79,14 @@ layout(set = 1, binding = 5) uniform texture2D environment;
 #endif
 
 // <ELIM> Sky visibility: the cosine-weighted fraction of a texel's hemisphere that
-// sees the sky (a Q3 sky face, or nothing at all). While ray batches accumulate,
-// .g + .b hold the running sum as 16-bit fixed point (high byte, low byte, in
-// units of 1/255); the last batch writes the fraction to .rgb for denoise/dilate.
+// sees the sky (a Q3 sky face, or nothing at all). Encoded like the shadowmask.
 #if defined(MODE_BOUNCE_LIGHT) && defined(USE_SKY_VISIBILITY)
 layout(rgba8, set = 1, binding = 6) uniform restrict image2DArray sky_visibility;
 #endif
 // </ELIM>
 
 // <ELIM> Emitter arcs, read-modify-written across light batches like the shadowmask:
-// arc_a = (A.xy hemi-octahedral, half-width, 1 + log runner-up intensity;
+// arc_a = (A.xy hemi-octahedral, half-width, 1 + log runner-up intensity, negative for a stand-in sample;
 //          0 = texel not processed),
 // arc_b = (B.xy hemi-octahedral, log intensity, log intensity = selection key).
 #if defined(MODE_DIRECT_LIGHT) && defined(USE_EMITTER_ARCS)
@@ -137,6 +136,28 @@ float arc_decode_log(float p_enc) {
 #endif
 // </ELIM>
 
+// <ELIM>
+#ifdef MODE_DECODE_MASK
+layout(rgba8, set = 1, binding = 0) uniform restrict image2DArray mask_image;
+#endif
+
+// The RGBA8 masks accumulate over batches and passes, and an 8-bit value would lose
+// up to half a step in each. Until MODE_DECODE_MASK, .g + .b hold the mask as 16-bit
+// fixed point (high byte, low byte, in units of 1/255). Alpha says what the texel
+// holds: 1 for proper samples, STAND_IN_MASK_ALPHA for stand-ins (see is_stand_in).
+const float STAND_IN_MASK_ALPHA = 0.25;
+
+float mask_decode(vec4 p_texel) {
+	return (round(p_texel.g * 255.0) + p_texel.b) / 255.0;
+}
+
+vec4 mask_encode(float p_mask, float p_sample_count) {
+	const float scaled = p_mask * 255.0;
+	const float high = min(floor(scaled), 255.0);
+	return vec4(0.0, high / 255.0, scaled - high, p_sample_count < 0.0 ? STAND_IN_MASK_ALPHA : 1.0);
+}
+// </ELIM>
+
 #if defined(MODE_DILATE) || defined(MODE_DENOISE) || defined(MODE_PACK_L1_COEFFS)
 layout(rgba16f, set = 1, binding = 0) uniform restrict writeonly image2DArray dest_light;
 layout(set = 1, binding = 1) uniform texture2DArray source_light;
@@ -177,7 +198,7 @@ layout(push_constant, std430) uniform Params {
 	// <ELIM> Visibility rays per texel for analytic area-poly surface lights. The
 	// block must stay 48 bytes, matching sizeof(PushConstant) in lightmapper_rd.h.
 	uint surface_light_vis_rays;
-	uint pad0;
+	uint jitter_pass;
 	// </ELIM>
 }
 params;
@@ -508,6 +529,12 @@ uint hash(uint value) {
 uint random_seed(ivec3 seed) {
 	return hash(seed.x ^ hash(seed.y ^ hash(seed.z)));
 }
+
+// <ELIM> Gives each jittered pass its own noise. The first pass keeps the seed.
+uint jitter_seed(uint p_seed) {
+	return params.jitter_pass == 0u ? p_seed : hash(p_seed ^ (params.jitter_pass * 0x9E3779B9u));
+}
+// </ELIM>
 
 // generates a random value in range [0.0, 1.0)
 float randomize(inout uint value) {
@@ -1424,6 +1451,23 @@ vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, f
 
 #endif
 
+// <ELIM>
+// What the unocclude pass lowers a poor sample's position alpha to.
+const float STAND_IN_POSITION_ALPHA = 0.75;
+
+// Some samples of a jittered pass are poor. On a chart edge (the raster's wireframe
+// draw, normal alpha 0) or right against a wall, half of the rays start behind the
+// geometry; inside a solid they see nothing. Such a sample only stands in for its texel
+// until a pass samples it properly.
+bool is_stand_in(float p_normal_alpha, float p_position_alpha) {
+#ifdef USE_JITTERED_PASSES
+	return p_normal_alpha < 0.5 || p_position_alpha <= STAND_IN_POSITION_ALPHA;
+#else
+	return false;
+#endif
+}
+// </ELIM>
+
 void main() {
 	// Check if invocation is out of bounds.
 #ifdef MODE_LIGHT_PROBES
@@ -1440,7 +1484,11 @@ void main() {
 #endif
 
 #ifdef MODE_DIRECT_LIGHT
-	vec3 normal = texelFetch(sampler2DArray(source_normal, linear_sampler), ivec3(atlas_pos, params.atlas_slice), 0).xyz;
+	// <ELIM>
+	// vec3 normal = texelFetch(sampler2DArray(source_normal, linear_sampler), ivec3(atlas_pos, params.atlas_slice), 0).xyz;
+	const vec4 normal_texel = texelFetch(sampler2DArray(source_normal, linear_sampler), ivec3(atlas_pos, params.atlas_slice), 0);
+	vec3 normal = normal_texel.xyz;
+	// </ELIM>
 	if (length(normal) < 0.5) {
 		return; //empty texel, no process
 	}
@@ -1463,6 +1511,22 @@ void main() {
 	// read-modify-write their partial sum. submit()+sync() between batches makes each
 	// see the previous batch's stores.
 	bool first_light_batch = (params.light_from == 0u);
+
+	// Jittered passes: the accumulators hold the mean of one sample per pass, and the
+	// lights' alpha counts the samples. Stand-ins count negative, and the first proper
+	// sample replaces them.
+	const bool stand_in = is_stand_in(normal_texel.w, texelFetch(sampler2DArray(source_position, linear_sampler), ivec3(atlas_pos, params.atlas_slice), 0).w);
+	float sample_count = imageLoad(dest_light, ivec3(atlas_pos, params.atlas_slice)).a;
+	if (stand_in && sample_count > 0.0) {
+		return;
+	}
+	if (first_light_batch) {
+		sample_count = stand_in ? sample_count - 1.0 : max(sample_count, 0.0) + 1.0;
+	}
+	// The mean takes this pass in as prev * prev_weight + batch * batch_weight.
+	const float batch_weight = 1.0 / abs(sample_count);
+	const float prev_weight = first_light_batch ? 1.0 - batch_weight : 1.0;
+	const bool has_prev = !first_light_batch || abs(sample_count) > 1.0;
 	// </ELIM>
 
 	vec3 light_for_texture = vec3(0.0);
@@ -1510,7 +1574,7 @@ void main() {
 	// all lights (TDR guard).
 	// for (uint i = 0; i < bake_params.light_count; i++) {
 	for (uint i = params.light_from; i < params.light_to; i++) {
-		uint noise = random_seed(ivec3(atlas_pos, 43573547 + int(i)));
+		uint noise = jitter_seed(random_seed(ivec3(atlas_pos, 43573547 + int(i))));
 	// </ELIM>
 		vec3 light;
 		vec3 light_dir;
@@ -1631,79 +1695,76 @@ void main() {
 				prev_tex = imageLoad(accum_light, cap_pos).rgb;
 				prev_bounces = imageLoad(dest_light, cap_pos).rgb;
 			}
-			light_for_texture = max(light_for_texture - excess, -prev_tex / to_stored);
-			light_for_bounces = max(light_for_bounces - excess, -prev_bounces / to_stored);
+			light_for_texture = max(light_for_texture - excess, -prev_tex / (to_stored * batch_weight));
+			light_for_bounces = max(light_for_bounces - excess, -prev_bounces / (to_stored * batch_weight));
 		}
 	}
 #endif
 	// </ELIM>
 
 	light_for_bounces *= bake_params.exposure_normalization;
-	// <ELIM> Batch-accumulate into dest_light (the bounce source), rounded so the sum
-	// does not depend on the batch count. Each store gets its own rounding seed.
+	// <ELIM> Accumulate into dest_light (the bounce source, cleared before the first
+	// pass), rounded so the sum does not depend on the batch count. Each store gets
+	// its own rounding seed.
 	// imageStore(dest_light, ivec3(atlas_pos, params.atlas_slice), vec4(light_for_bounces, 1.0));
-	const uint round_seed = random_seed(ivec3(atlas_pos, 0x10000000 + int(params.light_from) * 8));
-	if (first_light_batch) {
-		imageStore(dest_light, ivec3(atlas_pos, params.atlas_slice), lm_round_half_rgb(vec4(light_for_bounces, 1.0), round_seed));
-	} else {
-		vec3 prev_bounces = imageLoad(dest_light, ivec3(atlas_pos, params.atlas_slice)).rgb;
-		imageStore(dest_light, ivec3(atlas_pos, params.atlas_slice), lm_round_half_rgb(vec4(prev_bounces + light_for_bounces, 1.0), round_seed));
+	const uint round_seed = jitter_seed(random_seed(ivec3(atlas_pos, 0x10000000 + int(params.light_from) * 8)));
+	{
+		const ivec3 light_pos = ivec3(atlas_pos, params.atlas_slice);
+		const vec3 prev_bounces = has_prev ? imageLoad(dest_light, light_pos).rgb * prev_weight : vec3(0.0);
+		imageStore(dest_light, light_pos, lm_round_half_rgb(vec4(prev_bounces + light_for_bounces * batch_weight, sample_count), round_seed));
 	}
 	// </ELIM>
 
 #ifdef USE_SH_LIGHTMAPS
-	// <ELIM> Batch-accumulate the SH coefficients. Only .rgb accumulates; alpha stays
-	// 1.0 as in the original stores.
+	// <ELIM> Accumulate the SH coefficients like dest_light above.
 	// Keep for adding at the end.
 	// imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice * 4 + 0), sh_accum[0]);
 	// imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice * 4 + 1), sh_accum[1]);
 	// imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice * 4 + 2), sh_accum[2]);
 	// imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice * 4 + 3), sh_accum[3]);
 	for (int sh_i = 0; sh_i < 4; sh_i++) {
-		if (first_light_batch) {
-			imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice * 4 + sh_i), lm_round_half_rgb(sh_accum[sh_i], round_seed + 1u + uint(sh_i)));
-		} else {
-			vec3 prev_sh = imageLoad(accum_light, ivec3(atlas_pos, params.atlas_slice * 4 + sh_i)).rgb;
-			imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice * 4 + sh_i), lm_round_half_rgb(vec4(prev_sh + sh_accum[sh_i].rgb, 1.0), round_seed + 1u + uint(sh_i)));
-		}
+		const ivec3 sh_pos = ivec3(atlas_pos, params.atlas_slice * 4 + sh_i);
+		const vec3 prev_sh = has_prev ? imageLoad(accum_light, sh_pos).rgb * prev_weight : vec3(0.0);
+		imageStore(accum_light, sh_pos, lm_round_half_rgb(vec4(prev_sh + sh_accum[sh_i].rgb * batch_weight, sample_count), round_seed + 1u + uint(sh_i)));
 	}
 	// </ELIM>
 #else
 	light_for_texture *= bake_params.exposure_normalization;
-	// <ELIM> Batch-accumulate the final direct-light texture (see dest_light above).
+	// <ELIM> Accumulate the final direct-light texture like dest_light above.
 	// imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice), vec4(light_for_texture, 1.0));
-	if (first_light_batch) {
-		imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice), lm_round_half_rgb(vec4(light_for_texture, 1.0), round_seed + 1u));
-	} else {
-		vec3 prev_tex = imageLoad(accum_light, ivec3(atlas_pos, params.atlas_slice)).rgb;
-		imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice), lm_round_half_rgb(vec4(prev_tex + light_for_texture, 1.0), round_seed + 1u));
+	{
+		const ivec3 light_pos = ivec3(atlas_pos, params.atlas_slice);
+		const vec3 prev_tex = has_prev ? imageLoad(accum_light, light_pos).rgb * prev_weight : vec3(0.0);
+		imageStore(accum_light, light_pos, lm_round_half_rgb(vec4(prev_tex + light_for_texture * batch_weight, sample_count), round_seed + 1u));
 	}
 	// </ELIM>
 #endif
 
 #ifdef USE_SHADOWMASK
-	// <ELIM> Batch-accumulate the shadowmask with max(): the directional light lands
-	// in exactly one batch and the others contribute 0.
+	// <ELIM> Accumulate the shadowmask: the directional light lands in exactly one
+	// batch of each pass and the others contribute 0.
 	// imageStore(shadowmask, ivec3(atlas_pos, params.atlas_slice), vec4(shadowmask_value, shadowmask_value, shadowmask_value, 1.0));
-	float shadowmask_out = shadowmask_value;
-	if (!first_light_batch) {
-		shadowmask_out = max(imageLoad(shadowmask, ivec3(atlas_pos, params.atlas_slice)).r, shadowmask_value);
+	{
+		const ivec3 mask_pos = ivec3(atlas_pos, params.atlas_slice);
+		const float prev_mask = mask_decode(imageLoad(shadowmask, mask_pos)) * prev_weight;
+		imageStore(shadowmask, mask_pos, mask_encode(prev_mask + shadowmask_value * batch_weight, sample_count));
 	}
-	imageStore(shadowmask, ivec3(atlas_pos, params.atlas_slice), vec4(shadowmask_out, shadowmask_out, shadowmask_out, 1.0));
 	// </ELIM>
 #endif
 
 	// <ELIM> Fit this batch's dominant emitter with an arc and keep it if it beats
-	// the previous batches' winner (log irradiance in arc_b.a is the key).
+	// the previous batches' winner (log irradiance in arc_b.a is the key). Arcs of
+	// different emitters have no mean, so a texel keeps those of its first
+	// proper sample, or of its first stand-in, which arc_a.a marks with its sign.
 #ifdef USE_EMITTER_ARCS
-	{
+	if (abs(sample_count) == 1.0) {
 		ivec3 arc_pos = ivec3(atlas_pos, params.atlas_slice);
 		float prev_key = first_light_batch ? 0.0 : imageLoad(emitter_arc_b, arc_pos).a;
 		vec4 prev_a = first_light_batch ? vec4(0.5, 0.5, 0.0, 1.0) : imageLoad(emitter_arc_a, arc_pos);
 		float batch_best = arc_best_luma * bake_params.exposure_normalization;
-		float second = max(arc_decode_log(prev_a.a - 1.0), arc_second_luma * bake_params.exposure_normalization);
+		float second = max(arc_decode_log(abs(prev_a.a) - 1.0), arc_second_luma * bake_params.exposure_normalization);
 		second = max(second, min(arc_decode_log(prev_key), batch_best));
-		float second_enc = 1.0 + arc_encode_log(second);
+		float second_enc = (1.0 + arc_encode_log(second)) * (stand_in ? -1.0 : 1.0);
 		float key = arc_encode_log(batch_best);
 		bool stored = false;
 		if (key > prev_key) {
@@ -1762,11 +1823,28 @@ void main() {
 	// </ELIM>
 
 	// Retrieve starting normal and position.
-	vec3 normal = texelFetch(sampler2DArray(source_normal, linear_sampler), ivec3(atlas_pos, params.atlas_slice), 0).xyz;
+	// <ELIM>
+	// vec3 normal = texelFetch(sampler2DArray(source_normal, linear_sampler), ivec3(atlas_pos, params.atlas_slice), 0).xyz;
+	const vec4 normal_texel = texelFetch(sampler2DArray(source_normal, linear_sampler), ivec3(atlas_pos, params.atlas_slice), 0);
+	vec3 normal = normal_texel.xyz;
+	// </ELIM>
 	if (length(normal) < 0.5) {
 		// The pixel is empty, skip processing it.
 		return;
 	}
+
+	// <ELIM> The passes the direct light counted are the ones to trace: stand-ins only
+	// where the texel has no proper sample.
+#ifdef USE_SH_LIGHTMAPS
+	const float sample_count = imageLoad(accum_light, ivec3(atlas_pos, params.atlas_slice * 4)).a;
+#else
+	const float sample_count = imageLoad(accum_light, ivec3(atlas_pos, params.atlas_slice)).a;
+#endif
+	if (sample_count > 0.0 && is_stand_in(normal_texel.w, texelFetch(sampler2DArray(source_position, linear_sampler), ivec3(atlas_pos, params.atlas_slice), 0).w)) {
+		return;
+	}
+	const float ray_total = float(params.ray_count) * max(abs(sample_count), 1.0);
+	// </ELIM>
 
 	vec3 position = texelFetch(sampler2DArray(source_position, linear_sampler), ivec3(atlas_pos, params.atlas_slice), 0).xyz;
 	int neighbor_offset = atlas_pos.x < bake_params.atlas_size.x - 1 ? 1 : -1;
@@ -1819,8 +1897,9 @@ void main() {
 	// </ELIM>
 	for (int i = 0; i < 4; i++) {
 		vec4 accum = imageLoad(accum_light, ivec3(atlas_pos, params.atlas_slice * 4 + i));
-		accum.rgb += sh_accum[i].rgb / float(params.ray_count);
 		// <ELIM>
+		// accum.rgb += sh_accum[i].rgb / float(params.ray_count);
+		accum.rgb += sh_accum[i].rgb / ray_total;
 		// imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice * 4 + i), accum);
 		imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice * 4 + i), lm_round_half_rgb(accum, round_seed + uint(i)));
 		// </ELIM>
@@ -1830,31 +1909,19 @@ void main() {
 	const uint round_seed = random_seed(ivec3(atlas_pos, 0x20000000 + int(params.ray_from) * 8));
 	// </ELIM>
 	vec4 accum = imageLoad(accum_light, ivec3(atlas_pos, params.atlas_slice));
-	accum.rgb += light_accum / float(params.ray_count);
 	// <ELIM>
+	// accum.rgb += light_accum / float(params.ray_count);
+	accum.rgb += light_accum / ray_total;
 	// imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice), accum);
 	imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice), lm_round_half_rgb(accum, round_seed));
 	// </ELIM>
 #endif
 
-	// <ELIM> An 8-bit running fraction would lose up to half a step per batch, which
-	// over dozens of batches is a visible bias; 16-bit fixed point is exact enough.
+	// <ELIM>
 #ifdef USE_SKY_VISIBILITY
 	{
 		const ivec3 sky_pos = ivec3(atlas_pos, params.atlas_slice);
-		float sky_sum = 0.0;
-		if (params.ray_from > 0u) {
-			const vec4 prev = imageLoad(sky_visibility, sky_pos);
-			sky_sum = round(prev.g * 255.0) + prev.b;
-		}
-		sky_sum += float(sky_hits) * 255.0 / float(params.ray_count);
-		if (params.ray_to >= params.ray_count) {
-			const float sky = clamp(sky_sum / 255.0, 0.0, 1.0);
-			imageStore(sky_visibility, sky_pos, vec4(sky, sky, sky, 1.0));
-		} else {
-			const float sky_high = min(floor(sky_sum), 255.0);
-			imageStore(sky_visibility, sky_pos, vec4(0.0, sky_high / 255.0, sky_sum - sky_high, 1.0));
-		}
+		imageStore(sky_visibility, sky_pos, mask_encode(mask_decode(imageLoad(sky_visibility, sky_pos)) + float(sky_hits) / ray_total, sample_count));
 	}
 #endif
 	// </ELIM>
@@ -1892,12 +1959,37 @@ void main() {
 	vec3 bitangent = normalize(cross(tangent, face_normal));
 	vec3 base_pos = vertex_pos + face_normal * bake_params.bias; // Raise a bit.
 
-	vec3 rays[4] = vec3[](tangent, bitangent, -tangent, -bitangent);
+	// <ELIM> Jittered passes rely on finding every sample in or against a solid, so they
+	// look along the diagonals too: a wall may stand at any angle to the tangents.
+#ifdef USE_JITTERED_PASSES
+	const int direction_count = 8;
+	const vec3 diagonal_a = (tangent + bitangent) * sqrt(0.5);
+	const vec3 diagonal_b = (tangent - bitangent) * sqrt(0.5);
+	vec3 rays[direction_count] = vec3[](tangent, bitangent, -tangent, -bitangent, diagonal_a, diagonal_b, -diagonal_a, -diagonal_b);
+#else
+	const int direction_count = 4;
+	vec3 rays[direction_count] = vec3[](tangent, bitangent, -tangent, -bitangent);
+#endif
+	// </ELIM>
 	float min_d = 1e20;
 	float unocclude_mask = 0.0;
 
-	for (int i = 0; i < 4; i++) {
-		vec3 ray_to = base_pos + rays[i] * texel_size * params.denoiser_range;
+	// <ELIM> The denoiser averages denoiser_range texels around each one, and those inside
+	// a solid have to be found to stay out. With jittered passes MODE_DILATE must know
+	// them as well. It searches a texel of the lightmap around the texels at a solid's
+	// face, some of which lie that far inside themselves.
+#ifdef USE_JITTERED_PASSES
+	const float reach = texel_size * (max(float(params.denoiser_range), 2.0 * bake_params.supersampling_factor) + 1.0);
+#else
+	const float reach = texel_size * params.denoiser_range;
+#endif
+	// </ELIM>
+
+	for (int i = 0; i < direction_count; i++) {
+		// <ELIM>
+		// vec3 ray_to = base_pos + rays[i] * texel_size * params.denoiser_range;
+		vec3 ray_to = base_pos + rays[i] * reach;
+		// </ELIM>
 		float d;
 		vec3 norm;
 
@@ -1914,6 +2006,24 @@ void main() {
 			}
 		}
 	}
+
+	// <ELIM> Samples inside a solid but too deep to be killed above, and those against a
+	// wall, on either side of it. Rays pass through what is less than a bias ahead, and
+	// light rays start a bias away, so this search starts behind the sample and ends a
+	// little past that. The ray away from a wall finds the samples just inside it.
+#ifdef USE_JITTERED_PASSES
+	bool poor = unocclude_mask > 0.0;
+	for (int i = 0; i < direction_count && !poor; i++) {
+		const vec3 behind = base_pos - rays[i] * bake_params.bias * 2.0;
+		float d;
+		vec3 norm;
+		poor = trace_ray_closest_hit_distance(behind, base_pos + rays[i] * bake_params.bias * 3.0, d, norm) == RAY_FRONT;
+	}
+	if (poor) {
+		position_alpha.a = min(position_alpha.a, STAND_IN_POSITION_ALPHA);
+	}
+#endif
+	// </ELIM>
 
 	position_alpha.xyz = vertex_pos;
 
@@ -1994,7 +2104,27 @@ void main() {
 
 	vec4 texel_color = texelFetch(sampler2DArray(source_light, linear_sampler), ivec3(atlas_pos, params.atlas_slice), 0);
 
-	for (int radius = 1; radius <= max_radius; radius++) {
+	// <ELIM> The search below starts at the neighbours, so a lit texel takes its left
+	// neighbour's light and the whole atlas moves by a texel. Jittered samples are
+	// centred on their texel, so there a lit texel keeps its own light.
+	// One with only stand-ins gives way to a properly sampled texel within one texel of
+	// the lightmap. An empty one takes a stand-in when nothing better is as near: past
+	// it may be another chart.
+	int search_radius = max_radius;
+#ifdef USE_JITTERED_PASSES
+	if (texel_color.a > 0.5) {
+		imageStore(dest_light, ivec3(atlas_pos, params.atlas_slice), vec4(texel_color.rgb, 1.0));
+		return;
+	}
+	vec4 stand_in = texel_color;
+	const bool is_empty = stand_in.a == 0.0;
+	if (!is_empty) {
+		search_radius = max(int(bake_params.supersampling_factor), 1);
+	}
+#endif
+	// for (int radius = 1; radius <= max_radius; radius++) {
+	for (int radius = 1; radius <= search_radius; radius++) {
+		// </ELIM>
 		for (uint i = 0; i < 8; i++) {
 			const ivec2 sample_pos = atlas_pos + directions[i] * radius;
 			// Texture bounds check for robustness.
@@ -2004,6 +2134,13 @@ void main() {
 			}
 
 			vec4 neighbor_color = texelFetch(sampler2DArray(source_light, linear_sampler), ivec3(sample_pos, params.atlas_slice), 0);
+			// <ELIM>
+#ifdef USE_JITTERED_PASSES
+			if (stand_in.a == 0.0) {
+				stand_in = neighbor_color;
+			}
+#endif
+			// </ELIM>
 			if (neighbor_color.a > 0.5) {
 				texel_color = neighbor_color;
 				break;
@@ -2013,7 +2150,22 @@ void main() {
 		if (texel_color.a > 0.5) {
 			break;
 		}
+		// <ELIM>
+#ifdef USE_JITTERED_PASSES
+		if (is_empty && stand_in.a != 0.0) {
+			break;
+		}
+#endif
+		// </ELIM>
 	}
+
+	// <ELIM>
+#ifdef USE_JITTERED_PASSES
+	if (texel_color.a <= 0.5) {
+		texel_color = vec4(stand_in.rgb, stand_in.a != 0.0 ? 1.0 : 0.0);
+	}
+#endif
+	// </ELIM>
 
 	imageStore(dest_light, ivec3(atlas_pos, params.atlas_slice), texel_color);
 
@@ -2109,6 +2261,12 @@ void main() {
 					vec3 search_albedo = texelFetch(sampler2DArray(albedo_tex, linear_sampler), ivec3(search_pos, params.atlas_slice), 0).rgb;
 					vec3 search_normal = texelFetch(sampler2DArray(source_normal, linear_sampler), ivec3(search_pos, params.atlas_slice), 0).xyz;
 					float search_occlusion = texelFetch(sampler2DArray(unocclude_mask, linear_sampler), ivec3(search_pos, params.atlas_slice), 0).r;
+					// <ELIM> That mask is one pass's. The light's alpha says whether any
+					// pass sampled the texel properly (see is_stand_in).
+#ifdef USE_JITTERED_PASSES
+					search_occlusion = texelFetch(sampler2DArray(source_light, linear_sampler), ivec3(search_pos, lightmap_slice), 0).a > 0.5 ? 0.0 : 1.0;
+#endif
+					// </ELIM>
 					float patch_square_dist = 0.0f;
 					for (int offset_y = -HALF_PATCH_WINDOW; offset_y <= HALF_PATCH_WINDOW; offset_y++) {
 						for (int offset_x = -HALF_PATCH_WINDOW; offset_x <= HALF_PATCH_WINDOW; offset_x++) {
@@ -2189,6 +2347,18 @@ void main() {
 	}
 #endif
 
+	// <ELIM> A finished mask becomes plain grey for denoise and dilate.
+#ifdef MODE_DECODE_MASK
+	{
+		const ivec3 mask_pos = ivec3(atlas_pos, params.atlas_slice);
+		const vec4 encoded = imageLoad(mask_image, mask_pos);
+		if (encoded.a > 0.0) {
+			imageStore(mask_image, mask_pos, vec4(vec3(clamp(mask_decode(encoded), 0.0, 1.0)), encoded.a));
+		}
+	}
+#endif
+	// </ELIM>
+
 	// <ELIM> Emitter-arc layers. Gutter texels take their nearest processed
 	// neighbour, the same search as MODE_DILATE; that pass cannot be reused because
 	// it keys on alpha, which these layers spend on data. The sun mask is already
@@ -2199,9 +2369,13 @@ void main() {
 		vec4 arc_a = texelFetch(sampler2DArray(source_arc_a, linear_sampler), arc_pos, 0);
 		vec4 arc_b = texelFetch(sampler2DArray(source_arc_b, linear_sampler), arc_pos, 0);
 		if (arc_a.a < 0.5) {
-			const int max_radius = int(4.0 * bake_params.supersampling_factor);
+			// A negative alpha is a stand-in sample's: see MODE_DILATE.
+			const bool is_empty = arc_a.a == 0.0;
+			vec4 stand_in_a = arc_a;
+			vec4 stand_in_b = arc_b;
+			const int max_radius = int((is_empty ? 4.0 : 1.0) * bake_params.supersampling_factor);
 			const ivec2 directions[8] = ivec2[8](ivec2(-1, 0), ivec2(0, 1), ivec2(1, 0), ivec2(0, -1), ivec2(-1, -1), ivec2(-1, 1), ivec2(1, -1), ivec2(1, 1));
-			for (int radius = 1; radius <= max_radius && arc_a.a < 0.5; radius++) {
+			for (int radius = 1; radius <= max_radius && arc_a.a < 0.5 && !(is_empty && stand_in_a.a != 0.0); radius++) {
 				for (uint i = 0; i < 8; i++) {
 					const ivec2 sample_pos = atlas_pos + directions[i] * radius;
 					if (any(lessThan(sample_pos, ivec2(0))) || any(greaterThanEqual(sample_pos, textureSize(source_arc_a, 0).xy))) {
@@ -2213,7 +2387,15 @@ void main() {
 						arc_b = texelFetch(sampler2DArray(source_arc_b, linear_sampler), ivec3(sample_pos, params.atlas_slice), 0);
 						break;
 					}
+					if (stand_in_a.a == 0.0 && neighbor_a.a < 0.0) {
+						stand_in_a = neighbor_a;
+						stand_in_b = texelFetch(sampler2DArray(source_arc_b, linear_sampler), ivec3(sample_pos, params.atlas_slice), 0);
+					}
 				}
+			}
+			if (arc_a.a < 0.5 && stand_in_a.a < 0.0) {
+				arc_a = vec4(stand_in_a.rgb, -stand_in_a.a);
+				arc_b = stand_in_b;
 			}
 		}
 		if (arc_a.a < 0.5) {

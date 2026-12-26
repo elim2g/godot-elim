@@ -59,6 +59,9 @@
 		<member name="interior" type="bool" setter="set_interior" getter="is_interior" default="false">
 			If [code]true[/code], ignore environment lighting when baking lightmaps.
 		</member>
+		<member name="jitter_passes" type="int" setter="set_jitter_passes" getter="get_jitter_passes" default="1">
+			The number of times the lighting is baked at a different position inside each texel, with the results averaged before denoising. Like [member supersampling], this smooths shadow edges and reduces noise, but it costs bake time instead of memory: 4 passes trace about as many rays as a [member supersampling_factor] of [code]2.0[/code] and need no more memory than 1 pass. Can be combined with [member supersampling].
+		</member>
 		<member name="light_data" type="LightmapGIData" setter="set_light_data" getter="get_light_data">
 			The [LightmapGIData] associated to this [LightmapGI] node. This resource is automatically created after baking, and is not meant to be created manually.
 		</member>

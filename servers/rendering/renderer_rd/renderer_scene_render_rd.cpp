@@ -1580,6 +1580,18 @@ TypedArray<Image> RendererSceneRenderRD::bake_render_uv2(RID p_base, const Typed
 	fb_tex.push_back(depth_write_tex);
 	fb_tex.push_back(depth_tex);
 
+	// <ELIM> The targets of a big mesh may not fit in GPU memory. No images, then:
+	// LightmapGI reports it as such.
+	if (fb_tex.has(RID())) {
+		for (const RID &tex : fb_tex) {
+			if (tex.is_valid()) {
+				RD::get_singleton()->free_rid(tex);
+			}
+		}
+		ERR_FAIL_V_MSG(TypedArray<Image>(), vformat("Could not create the %dx%d render targets of a mesh's UV2.", p_image_size.width, p_image_size.height));
+	}
+	// </ELIM>
+
 	RID fb = RD::get_singleton()->framebuffer_create(fb_tex);
 
 	//RID sampled_light;

@@ -22,7 +22,10 @@ layout(push_constant, std430) uniform Params {
 	vec3 to_cell_offset;
 	float bias;
 	ivec3 grid_size;
-	uint pad2;
+	// <ELIM>
+	// uint pad2;
+	uint edge_samples;
+	// </ELIM>
 }
 params;
 
@@ -77,7 +80,10 @@ layout(push_constant, std430) uniform Params {
 	vec3 to_cell_offset;
 	float bias;
 	ivec3 grid_size;
-	uint pad2;
+	// <ELIM>
+	// uint pad2;
+	uint edge_samples;
+	// </ELIM>
 }
 params;
 
@@ -163,5 +169,8 @@ void main() {
 	}
 
 	position = vec4(vertex_pos, 1.0);
-	normal = vec4(normalize(normal_interp), 1.0);
+	// <ELIM> Alpha 0 marks a sample of the wireframe draw, which lies on a chart edge.
+	// normal = vec4(normalize(normal_interp), 1.0);
+	normal = vec4(normalize(normal_interp), params.edge_samples != 0u ? 0.0 : 1.0);
+	// </ELIM>
 }

@@ -310,7 +310,10 @@ class LightmapperRD : public Lightmapper {
 		float to_cell_offset[3] = {};
 		float bias = 0.0;
 		int32_t grid_size[3] = {};
-		uint32_t pad2 = 0;
+		// <ELIM> 1 marks the texels this draw writes as edge samples (lm_raster.glsl).
+		// uint32_t pad2 = 0;
+		uint32_t edge_samples = 0;
+		// </ELIM>
 	};
 
 	struct RasterSeamsPushConstant {
@@ -341,9 +344,9 @@ class LightmapperRD : public Lightmapper {
 		uint32_t probe_count = 0;
 		uint32_t denoiser_range = 0;
 		// <ELIM> RD rounds the shader's push-constant range up to a 16-byte multiple,
-		// and sizeof(PushConstant) must equal it (48); pad0 keeps that size.
+		// and sizeof(PushConstant) must equal it (48).
 		uint32_t surface_light_vis_rays = 16;
-		uint32_t pad0 = 0;
+		uint32_t jitter_pass = 0;
 		// </ELIM>
 	};
 
@@ -382,7 +385,19 @@ class LightmapperRD : public Lightmapper {
 
 	BakeError _blit_meshes_into_atlas(int p_max_texture_size, int p_denoiser_range, Vector<Ref<Image>> &albedo_images, Vector<Ref<Image>> &emission_images, AABB &bounds, Size2i &atlas_size, int &atlas_slices, float p_supersampling_factor, BakeStepFunc p_step_function, void *p_bake_userdata);
 	void _create_acceleration_structures(RenderingDevice *rd, Size2i atlas_size, int atlas_slices, AABB &bounds, int grid_size, uint32_t p_cluster_size, Vector<Probe> &probe_positions, GenerateProbes p_generate_probes, Vector<int> &slice_triangle_count, Vector<int> &slice_seam_count, RID &vertex_buffer, RID &triangle_buffer, RID &lights_buffer, RID &r_triangle_indices_buffer, RID &r_cluster_indices_buffer, RID &r_cluster_aabbs_buffer, RID &probe_positions_buffer, RID &grid_texture, RID &seams_buffer, RID &r_poly_verts_buffer, BakeStepFunc p_step_function, void *p_bake_userdata);
-	void _raster_geometry(RenderingDevice *rd, Size2i atlas_size, int atlas_slices, int grid_size, AABB bounds, float p_bias, Vector<int> slice_triangle_count, RID position_tex, RID unocclude_tex, RID normal_tex, RID raster_depth_buffer, RID rasterize_shader, RID raster_base_uniform);
+	// <ELIM> The atlas is rastered once per jittered pass, so what every raster shares
+	// is created once.
+	// void _raster_geometry(RenderingDevice *rd, Size2i atlas_size, int atlas_slices, int grid_size, AABB bounds, float p_bias, Vector<int> slice_triangle_count, RID position_tex, RID unocclude_tex, RID normal_tex, RID raster_depth_buffer, RID rasterize_shader, RID raster_base_uniform);
+	struct RasterTargets {
+		LocalVector<RID> framebuffers; // One per atlas slice.
+		RID pipeline;
+		RID pipeline_wire;
+	};
+	static LocalVector<Vector2> _jitter_offsets(int p_passes);
+	RasterTargets _create_raster_targets(RenderingDevice *rd, int atlas_slices, RID position_tex, RID unocclude_tex, RID normal_tex, RID raster_depth_buffer, RID rasterize_shader);
+	void _raster_geometry(RenderingDevice *rd, const RasterTargets &p_targets, const Vector2 &p_texel_offset, bool p_mark_edges, Size2i atlas_size, int atlas_slices, int grid_size, AABB bounds, float p_bias, const Vector<int> &slice_triangle_count, RID raster_base_uniform);
+	BakeError _decode_mask(RenderingDevice *rd, const Ref<RDShaderFile> &compute_shader, RID compute_base_uniform_set, const PushConstant &p_push_constant, RID p_mask_tex, const Size2i &atlas_size, int atlas_slices);
+	// </ELIM>
 
 	BakeError _dilate(RenderingDevice *rd, Ref<RDShaderFile> &compute_shader, RID &compute_base_uniform_set, PushConstant &push_constant, RID &source_light_tex, RID &dest_light_tex, const Size2i &atlas_size, int atlas_slices);
 	BakeError _denoise(RenderingDevice *p_rd, Ref<RDShaderFile> &p_compute_shader, const RID &p_compute_base_uniform_set, PushConstant &p_push_constant, RID p_source_light_tex, RID p_source_normal_tex, RID p_dest_light_tex, RID p_unocclude_tex, float p_denoiser_strength, int p_denoiser_range, const Size2i &p_atlas_size, int p_atlas_slices, bool p_bake_sh, BakeStepFunc p_step_function, void *p_bake_userdata);
@@ -403,7 +418,7 @@ public:
 	virtual void add_area_poly_light(const String &p_name, bool p_static, const Vector3 &p_position, const Vector3 &p_normal, const Color &p_color, float p_energy, float p_indirect_energy, float p_area, float p_range, const PackedVector3Array &p_poly_verts, uint32_t p_group, float p_max_brightness = 0.0f) override;
 	// </ELIM>
 	virtual void add_probe(const Vector3 &p_position) override;
-	virtual BakeError bake(BakeQuality p_quality, bool p_use_denoiser, float p_denoiser_strength, int p_denoiser_range, int p_bounces, float p_bounce_indirect_energy, float p_bias, int p_max_texture_size, bool p_bake_sh, bool p_bake_shadowmask, bool p_texture_for_bounces, GenerateProbes p_generate_probes, const Ref<Image> &p_environment_panorama, const Basis &p_environment_transform, BakeStepFunc p_step_function = nullptr, void *p_bake_userdata = nullptr, float p_exposure_normalization = 1.0, float p_supersampling_factor = 1.0f, /* <ELIM> */ float p_bounce_saturation = 1.0f /* </ELIM> */) override;
+	virtual BakeError bake(BakeQuality p_quality, bool p_use_denoiser, float p_denoiser_strength, int p_denoiser_range, int p_bounces, float p_bounce_indirect_energy, float p_bias, int p_max_texture_size, bool p_bake_sh, bool p_bake_shadowmask, bool p_texture_for_bounces, GenerateProbes p_generate_probes, const Ref<Image> &p_environment_panorama, const Basis &p_environment_transform, BakeStepFunc p_step_function = nullptr, void *p_bake_userdata = nullptr, float p_exposure_normalization = 1.0, float p_supersampling_factor = 1.0f, /* <ELIM> */ float p_bounce_saturation = 1.0f, int p_jitter_passes = 1 /* </ELIM> */) override;
 
 	int get_bake_texture_count() const override;
 	Ref<Image> get_bake_texture(int p_index) const override;

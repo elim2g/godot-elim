@@ -230,6 +230,8 @@ private:
 	float bounce_indirect_energy = 1.0;
 	// <ELIM> Bounce chroma boost. 1.0 = upstream-identical.
 	float bounce_saturation = 1.0;
+	// Accumulated passes over sub-texel sample positions. 1 = upstream-identical.
+	int jitter_passes = 1;
 	// </ELIM>
 	float bias = 0.0005;
 	float texel_scale = 1.0;
@@ -275,6 +277,7 @@ private:
 		int bounces = 3;
 		float bounce_indirect_energy = 1.0;
 		float bounce_saturation = 1.0;
+		int jitter_passes = 1;
 		float bias = 0.0005;
 		int max_texture_size = 16384;
 		float supersampling_factor = 1.0;
@@ -434,6 +437,10 @@ public:
 	// <ELIM> Bounce chroma boost.
 	void set_bounce_saturation(float p_saturation);
 	float get_bounce_saturation() const;
+	// Supersampling over time instead of memory: the lighting is baked once per pass at
+	// a different position inside each texel, and the passes are averaged.
+	void set_jitter_passes(int p_passes);
+	int get_jitter_passes() const;
 	// </ELIM>
 	// <ELIM> The probes handed to the next bake sit on a lattice: the bake
 	// builds no tetrahedra or BSP over them and stores the lattice in the

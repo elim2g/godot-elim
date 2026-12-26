@@ -905,8 +905,51 @@ void LightmapperRD::_create_acceleration_structures(RenderingDevice *rd, Size2i 
 	}
 }
 
-void LightmapperRD::_raster_geometry(RenderingDevice *rd, Size2i atlas_size, int atlas_slices, int grid_size, AABB bounds, float p_bias, Vector<int> slice_triangle_count, RID position_tex, RID unocclude_tex, RID normal_tex, RID raster_depth_buffer, RID rasterize_shader, RID raster_base_uniform) {
-	Vector<RID> framebuffers;
+// <ELIM> Sample positions of the jittered passes inside a texel, in texels from its
+// centre and most central first: a golden-ratio lattice, which covers the texel evenly
+// for any pass count. One pass keeps the offset that single-pass bakes always had.
+LocalVector<Vector2> LightmapperRD::_jitter_offsets(int p_passes) {
+	LocalVector<Vector2> offsets;
+	if (p_passes <= 1) {
+		// Half pixel offset is required so the rasterizer doesn't output face edges directly aligned into pixels.
+		// This fixes artifacts where the pixel would be traced from the edge of a face, causing half the rays to
+		// be outside of the boundaries of the geometry. See <https://github.com/godotengine/godot/issues/69126>.
+		offsets.push_back(Vector2(-0.5f, -0.5f));
+		return offsets;
+	}
+
+	static constexpr double GOLDEN_RATIO_FRACTION = 0.6180339887498949;
+	// The unwrap puts chart edges on texel centres, so no pass may sample exactly there.
+	static constexpr real_t MIN_CENTRE_DISTANCE = 1.0f / 64.0f;
+
+	double y_mean = 0.0;
+	for (int i = 0; i < p_passes; i++) {
+		const double y = Math::fposmod((i + 0.5) * GOLDEN_RATIO_FRACTION, 1.0);
+		y_mean += y / p_passes;
+		offsets.push_back(Vector2((i + 0.5) / p_passes - 0.5, y));
+	}
+	for (Vector2 &offset : offsets) {
+		offset.y -= y_mean;
+		for (int axis = 0; axis < 2; axis++) {
+			if (Math::abs(offset[axis]) < MIN_CENTRE_DISTANCE) {
+				offset[axis] = MIN_CENTRE_DISTANCE;
+			}
+		}
+	}
+
+	struct CentralFirst {
+		bool operator()(const Vector2 &p_a, const Vector2 &p_b) const { return p_a.length_squared() < p_b.length_squared(); }
+	};
+	offsets.sort_custom<CentralFirst>();
+	return offsets;
+}
+
+// void LightmapperRD::_raster_geometry(RenderingDevice *rd, Size2i atlas_size, int atlas_slices, int grid_size, AABB bounds, float p_bias, Vector<int> slice_triangle_count, RID position_tex, RID unocclude_tex, RID normal_tex, RID raster_depth_buffer, RID rasterize_shader, RID raster_base_uniform) {
+LightmapperRD::RasterTargets LightmapperRD::_create_raster_targets(RenderingDevice *rd, int atlas_slices, RID position_tex, RID unocclude_tex, RID normal_tex, RID raster_depth_buffer, RID rasterize_shader) {
+	// Vector<RID> framebuffers;
+	RasterTargets targets;
+	LocalVector<RID> &framebuffers = targets.framebuffers;
+	// </ELIM>
 
 	for (int i = 0; i < atlas_slices; i++) {
 		RID slice_pos_tex = rd->texture_create_shared_from_slice(RD::TextureView(), position_tex, i, 0);
@@ -925,14 +968,28 @@ void LightmapperRD::_raster_geometry(RenderingDevice *rd, Size2i atlas_size, int
 	ds.enable_depth_write = true;
 	ds.depth_compare_operator = RD::COMPARE_OP_LESS; //so it does render same pixel twice
 
-	RID raster_pipeline = rd->render_pipeline_create(rasterize_shader, rd->framebuffer_get_format(framebuffers[0]), RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), ds, RD::PipelineColorBlendState::create_disabled(3), 0);
-	RID raster_pipeline_wire;
+	// <ELIM>
+	// RID raster_pipeline = rd->render_pipeline_create(rasterize_shader, rd->framebuffer_get_format(framebuffers[0]), RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), ds, RD::PipelineColorBlendState::create_disabled(3), 0);
+	// RID raster_pipeline_wire;
+	targets.pipeline = rd->render_pipeline_create(rasterize_shader, rd->framebuffer_get_format(framebuffers[0]), RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), ds, RD::PipelineColorBlendState::create_disabled(3), 0);
+	// </ELIM>
 	{
 		RD::PipelineRasterizationState rw;
 		rw.wireframe = true;
-		raster_pipeline_wire = rd->render_pipeline_create(rasterize_shader, rd->framebuffer_get_format(framebuffers[0]), RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, rw, RD::PipelineMultisampleState(), ds, RD::PipelineColorBlendState::create_disabled(3), 0);
+		// <ELIM>
+		// raster_pipeline_wire = rd->render_pipeline_create(rasterize_shader, rd->framebuffer_get_format(framebuffers[0]), RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, rw, RD::PipelineMultisampleState(), ds, RD::PipelineColorBlendState::create_disabled(3), 0);
+		targets.pipeline_wire = rd->render_pipeline_create(rasterize_shader, rd->framebuffer_get_format(framebuffers[0]), RD::INVALID_FORMAT_ID, RD::RENDER_PRIMITIVE_TRIANGLES, rw, RD::PipelineMultisampleState(), ds, RD::PipelineColorBlendState::create_disabled(3), 0);
+		// </ELIM>
 	}
 
+	// <ELIM>
+	return targets;
+}
+
+// p_texel_offset moves the geometry against the texel centres, in texels.
+// p_mark_edges flags the texels only the wireframe draw covers (lm_raster.glsl).
+void LightmapperRD::_raster_geometry(RenderingDevice *rd, const RasterTargets &p_targets, const Vector2 &p_texel_offset, bool p_mark_edges, Size2i atlas_size, int atlas_slices, int grid_size, AABB bounds, float p_bias, const Vector<int> &slice_triangle_count, RID raster_base_uniform) {
+	// </ELIM>
 	uint32_t triangle_offset = 0;
 	Vector<Color> clear_colors;
 	clear_colors.push_back(Color(0, 0, 0, 0));
@@ -955,21 +1012,34 @@ void LightmapperRD::_raster_geometry(RenderingDevice *rd, Size2i atlas_size, int
 		raster_push_constant.grid_size[1] = grid_size;
 		raster_push_constant.grid_size[2] = grid_size;
 
-		// Half pixel offset is required so the rasterizer doesn't output face edges directly aligned into pixels.
-		// This fixes artifacts where the pixel would be traced from the edge of a face, causing half the rays to
-		// be outside of the boundaries of the geometry. See <https://github.com/godotengine/godot/issues/69126>.
-		raster_push_constant.uv_offset[0] = -0.5f / float(atlas_size.x);
-		raster_push_constant.uv_offset[1] = -0.5f / float(atlas_size.y);
+		// <ELIM> See _jitter_offsets.
+		// raster_push_constant.uv_offset[0] = -0.5f / float(atlas_size.x);
+		// raster_push_constant.uv_offset[1] = -0.5f / float(atlas_size.y);
+		raster_push_constant.uv_offset[0] = p_texel_offset.x / float(atlas_size.x);
+		raster_push_constant.uv_offset[1] = p_texel_offset.y / float(atlas_size.y);
+		// </ELIM>
 
-		RD::DrawListID draw_list = rd->draw_list_begin(framebuffers[i], RD::DRAW_CLEAR_ALL, clear_colors, 1.0f, 0, Rect2(), RDD::BreadcrumbMarker::LIGHTMAPPER_PASS);
+		// <ELIM>
+		// RD::DrawListID draw_list = rd->draw_list_begin(framebuffers[i], RD::DRAW_CLEAR_ALL, clear_colors, 1.0f, 0, Rect2(), RDD::BreadcrumbMarker::LIGHTMAPPER_PASS);
+		RD::DrawListID draw_list = rd->draw_list_begin(p_targets.framebuffers[i], RD::DRAW_CLEAR_ALL, clear_colors, 1.0f, 0, Rect2(), RDD::BreadcrumbMarker::LIGHTMAPPER_PASS);
+		// </ELIM>
 		//draw opaque
-		rd->draw_list_bind_render_pipeline(draw_list, raster_pipeline);
+		// <ELIM>
+		// rd->draw_list_bind_render_pipeline(draw_list, raster_pipeline);
+		rd->draw_list_bind_render_pipeline(draw_list, p_targets.pipeline);
+		// </ELIM>
 		rd->draw_list_bind_uniform_set(draw_list, raster_base_uniform, 0);
 		rd->draw_list_set_push_constant(draw_list, &raster_push_constant, sizeof(RasterPushConstant));
 		rd->draw_list_draw(draw_list, false, 1, slice_triangle_count[i] * 3);
 		//draw wire
-		rd->draw_list_bind_render_pipeline(draw_list, raster_pipeline_wire);
+		// <ELIM>
+		// rd->draw_list_bind_render_pipeline(draw_list, raster_pipeline_wire);
+		rd->draw_list_bind_render_pipeline(draw_list, p_targets.pipeline_wire);
+		// </ELIM>
 		rd->draw_list_bind_uniform_set(draw_list, raster_base_uniform, 0);
+		// <ELIM>
+		raster_push_constant.edge_samples = p_mark_edges ? 1 : 0;
+		// </ELIM>
 		rd->draw_list_set_push_constant(draw_list, &raster_push_constant, sizeof(RasterPushConstant));
 		rd->draw_list_draw(draw_list, false, 1, slice_triangle_count[i] * 3);
 
@@ -1072,6 +1142,42 @@ LightmapperRD::BakeError LightmapperRD::_pack_emitter_arcs(RenderingDevice *rd, 
 	}
 	rd->compute_list_end();
 	rd->free_rid(compute_shader_pack);
+
+	return BAKE_OK;
+}
+// </ELIM>
+
+// <ELIM> Turns an accumulated mask into plain grey, in place (lm_compute.glsl
+// MODE_DECODE_MASK).
+LightmapperRD::BakeError LightmapperRD::_decode_mask(RenderingDevice *rd, const Ref<RDShaderFile> &compute_shader, RID compute_base_uniform_set, const PushConstant &p_push_constant, RID p_mask_tex, const Size2i &atlas_size, int atlas_slices) {
+	RID compute_shader_decode = rd->shader_create_from_spirv(compute_shader->get_spirv_stages("decode_mask"));
+	ERR_FAIL_COND_V(compute_shader_decode.is_null(), BAKE_ERROR_LIGHTMAP_CANT_PRE_BAKE_MESHES); //internal check, should not happen
+	RID compute_shader_decode_pipeline = rd->compute_pipeline_create(compute_shader_decode);
+
+	RD::Uniform u;
+	u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+	u.binding = 0;
+	u.append_id(p_mask_tex);
+	Vector<RD::Uniform> uniforms;
+	uniforms.push_back(u);
+	RID decode_uniform_set = rd->uniform_set_create(uniforms, compute_shader_decode, 1);
+
+	RD::ComputeListID compute_list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(compute_list, compute_shader_decode_pipeline);
+	rd->compute_list_bind_uniform_set(compute_list, compute_base_uniform_set, 0);
+	rd->compute_list_bind_uniform_set(compute_list, decode_uniform_set, 1);
+	// A copy: the caller's push constant is bake-global state.
+	PushConstant push_constant = p_push_constant;
+	push_constant.region_ofs[0] = 0;
+	push_constant.region_ofs[1] = 0;
+
+	for (int i = 0; i < atlas_slices; i++) {
+		push_constant.atlas_slice = i;
+		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
+		rd->compute_list_dispatch(compute_list, Math::division_round_up(atlas_size.x, 8), Math::division_round_up(atlas_size.y, 8), 1);
+	}
+	rd->compute_list_end();
+	rd->free_rid(compute_shader_decode);
 
 	return BAKE_OK;
 }
@@ -1483,7 +1589,7 @@ static bool _all_valid(std::initializer_list<RID> p_rids) {
 }
 // </ELIM>
 
-LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_denoiser, float p_denoiser_strength, int p_denoiser_range, int p_bounces, float p_bounce_indirect_energy, float p_bias, int p_max_texture_size, bool p_bake_sh, bool p_bake_shadowmask, bool p_texture_for_bounces, GenerateProbes p_generate_probes, const Ref<Image> &p_environment_panorama, const Basis &p_environment_transform, BakeStepFunc p_step_function, void *p_bake_userdata, float p_exposure_normalization, float p_supersampling_factor, /* <ELIM> */ float p_bounce_saturation /* </ELIM> */) {
+LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_denoiser, float p_denoiser_strength, int p_denoiser_range, int p_bounces, float p_bounce_indirect_energy, float p_bias, int p_max_texture_size, bool p_bake_sh, bool p_bake_shadowmask, bool p_texture_for_bounces, GenerateProbes p_generate_probes, const Ref<Image> &p_environment_panorama, const Basis &p_environment_transform, BakeStepFunc p_step_function, void *p_bake_userdata, float p_exposure_normalization, float p_supersampling_factor, /* <ELIM> */ float p_bounce_saturation, int p_jitter_passes /* </ELIM> */) {
 	int denoiser = GLOBAL_GET("rendering/lightmapping/denoising/denoiser");
 #ifdef TOOLS_ENABLED // <ELIM> OIDN setup is editor-only; runtime bakes force JNLM.
 	// EditorSettings only exists when the editor UI itself is running;
@@ -2148,7 +2254,13 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 
 	/* STEP 3: Raster the geometry to UV2 coords in the atlas textures GPU*/
 
-	_raster_geometry(rd, atlas_size, atlas_slices, grid_size, bounds, p_bias, slice_triangle_count, position_tex, unocclude_tex, normal_tex, raster_depth_buffer, rasterize_shader, raster_base_uniform);
+	// <ELIM> With more than one jittered pass, each pass rasters its own sample positions.
+	// _raster_geometry(rd, atlas_size, atlas_slices, grid_size, bounds, p_bias, slice_triangle_count, position_tex, unocclude_tex, normal_tex, raster_depth_buffer, rasterize_shader, raster_base_uniform);
+	const LocalVector<Vector2> jitter_offsets = _jitter_offsets(CLAMP(p_jitter_passes, 1, MAX_JITTER_PASSES));
+	const int jitter_passes = (int)jitter_offsets.size();
+	const RasterTargets raster_targets = _create_raster_targets(rd, atlas_slices, position_tex, unocclude_tex, normal_tex, raster_depth_buffer, rasterize_shader);
+	_raster_geometry(rd, raster_targets, jitter_offsets[0], jitter_passes > 1, atlas_size, atlas_slices, grid_size, bounds, p_bias, slice_triangle_count, raster_base_uniform);
+	// </ELIM>
 
 #ifdef DEBUG_TEXTURES
 
@@ -2198,6 +2310,9 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	}
 	if (bake_sky_visibility) {
 		defines += "\n#define USE_SKY_VISIBILITY\n";
+	}
+	if (jitter_passes > 1) {
+		defines += "\n#define USE_JITTERED_PASSES\n";
 	}
 	// </ELIM>
 
@@ -2270,6 +2385,9 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	// </ELIM>
 
 	/* UNOCCLUDE */
+	// <ELIM> Runs again after each jittered pass's raster.
+	RID unocclude_uniform_set;
+	// </ELIM>
 	{
 		Vector<RD::Uniform> uniforms;
 		{
@@ -2289,7 +2407,16 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 			}
 		}
 
-		RID unocclude_uniform_set = rd->uniform_set_create(uniforms, compute_shader_unocclude, 1);
+		// <ELIM>
+		// RID unocclude_uniform_set = rd->uniform_set_create(uniforms, compute_shader_unocclude, 1);
+		unocclude_uniform_set = rd->uniform_set_create(uniforms, compute_shader_unocclude, 1);
+	}
+	auto unocclude = [&]() {
+		PushConstant unocclude_push_constant = push_constant;
+		unocclude_push_constant.region_ofs[0] = 0;
+		unocclude_push_constant.region_ofs[1] = 0;
+		const Vector3i unocclude_groups(Math::division_round_up(atlas_size.x, 8), Math::division_round_up(atlas_size.y, 8), 1);
+		// </ELIM>
 
 		RD::ComputeListID compute_list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(compute_list, compute_shader_unocclude_pipeline);
@@ -2297,13 +2424,36 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		rd->compute_list_bind_uniform_set(compute_list, unocclude_uniform_set, 1);
 
 		for (int i = 0; i < atlas_slices; i++) {
-			push_constant.atlas_slice = i;
-			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
-			rd->compute_list_dispatch(compute_list, group_size.x, group_size.y, group_size.z);
+			// <ELIM>
+			// push_constant.atlas_slice = i;
+			// rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
+			// rd->compute_list_dispatch(compute_list, group_size.x, group_size.y, group_size.z);
+			unocclude_push_constant.atlas_slice = i;
+			rd->compute_list_set_push_constant(compute_list, &unocclude_push_constant, sizeof(PushConstant));
+			rd->compute_list_dispatch(compute_list, unocclude_groups.x, unocclude_groups.y, unocclude_groups.z);
+			// </ELIM>
 			//no barrier, let them run all together
 		}
 		rd->compute_list_end(); //done
-	}
+	// <ELIM>
+	// }
+	};
+	unocclude();
+
+	// Puts a jittered pass's samples in the position, normal and unocclude textures.
+	// Synced on its own, so the pacer does not time it as part of a dispatch.
+	int rastered_pass = 0;
+	auto raster_pass = [&](int p_pass) {
+		if (p_pass == rastered_pass) {
+			return;
+		}
+		rastered_pass = p_pass;
+		_raster_geometry(rd, raster_targets, jitter_offsets[p_pass], true, atlas_size, atlas_slices, grid_size, bounds, p_bias, slice_triangle_count, raster_base_uniform);
+		unocclude();
+		rd->submit();
+		rd->sync();
+	};
+	// </ELIM>
 
 #ifdef DEBUG_TEXTURES
 	for (int i = 0; i < atlas_slices; i++) {
@@ -2464,6 +2614,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		for (int li = 0; li < total_light_count; li = light_run_end[li]) {
 			fixture_runs++;
 		}
+		print_verbose(vformat("LightmapGI/RD: %d jittered pass(es) of a %dx%d atlas, %d slice(s).", jitter_passes, atlas_size.width, atlas_size.height, atlas_slices));
 		print_verbose(vformat("LightmapGI/RD: direct pass: %d light(s) in %d fixture run(s) (%d area-poly tri(s)), ray_count=%d, %.0f cost units/texel.",
 				total_light_count, fixture_runs, poly_tris_total, (int)push_constant.ray_count, light_cost_prefix[total_light_count]));
 
@@ -2496,7 +2647,15 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		// </ELIM>
 
 		int count = 0;
-		for (int s = 0; s < atlas_slices; s++) {
+		// <ELIM> Every slice once per jittered pass.
+		// for (int s = 0; s < atlas_slices; s++) {
+		const int pass_slices = jitter_passes * atlas_slices;
+		for (int ps = 0; ps < pass_slices; ps++) {
+			const int s = ps % atlas_slices;
+			const int pass = ps / atlas_slices;
+			raster_pass(pass);
+			push_constant.jitter_pass = pass;
+			// </ELIM>
 			push_constant.atlas_slice = s;
 
 			for (int i = 0; i < x_regions; i++) {
@@ -2541,7 +2700,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 						if (!p_step_function) {
 							return false;
 						}
-						const double p = (count + p_fraction) / (atlas_slices * x_regions * y_regions);
+						const double p = (count + p_fraction) / (pass_slices * x_regions * y_regions);
 						return p_step_function(0.5 + p * 0.1, vformat(RTR("Plot direct lighting %d%%"), int(p * 100.0)), p_bake_userdata, false);
 					};
 					auto band_texels = [&](int p_row_ofs, int p_rows) -> double {
@@ -2562,7 +2721,10 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 
 					count++;
 					if (p_step_function) {
-						int total = (atlas_slices * x_regions * y_regions);
+						// <ELIM>
+						// int total = (atlas_slices * x_regions * y_regions);
+						int total = (pass_slices * x_regions * y_regions);
+						// </ELIM>
 						int percent = count * 100 / total;
 						float p = float(count) / total * 0.1;
 						if (p_step_function(0.5 + p, vformat(RTR("Plot direct lighting %d%%"), percent), p_bake_userdata, false)) {
@@ -2703,7 +2865,16 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		}
 
 		int count = 0;
-		for (int s = 0; s < atlas_slices; s++) {
+		// <ELIM> Every slice once per jittered pass, last pass first: that one is still
+		// rastered, and the first pass, the most central, then stays for the denoiser.
+		// for (int s = 0; s < atlas_slices; s++) {
+		const int pass_slices = jitter_passes * atlas_slices;
+		for (int ps = 0; ps < pass_slices; ps++) {
+			const int s = ps % atlas_slices;
+			const int pass = jitter_passes - 1 - ps / atlas_slices;
+			raster_pass(pass);
+			push_constant.jitter_pass = pass;
+			// </ELIM>
 			push_constant.atlas_slice = s;
 
 			for (int i = 0; i < x_regions; i++) {
@@ -2718,7 +2889,8 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 
 					group_size = Vector3i(Math::division_round_up(w, 8), Math::division_round_up(h, 8), 1);
 
-					// <ELIM> Paced (row band, ray batch) dispatches; each band traces its rays in order.
+					// <ELIM> Paced (row band, ray batch) dispatches; each band traces its rays in
+					// order. A ray's index seeds it, so each jittered pass takes its own range.
 					/*
 					for (int k = 0; k < ray_iterations; k++) {
 						RD::ComputeListID compute_list = rd->compute_list_begin();
@@ -2756,8 +2928,9 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 					*/
 					auto dispatch_rays = [&](int p_row_ofs, int p_rows, int p_from, int p_to) {
 						push_constant.region_ofs[1] = y + p_row_ofs;
-						push_constant.ray_from = (uint32_t)p_from;
-						push_constant.ray_to = (uint32_t)p_to;
+						const uint32_t pass_first_ray = push_constant.jitter_pass * push_constant.ray_count;
+						push_constant.ray_from = pass_first_ray + (uint32_t)p_from;
+						push_constant.ray_to = pass_first_ray + (uint32_t)p_to;
 						RD::ComputeListID compute_list = rd->compute_list_begin();
 						rd->compute_list_bind_compute_pipeline(compute_list, compute_shader_secondary_pipeline);
 						rd->compute_list_bind_uniform_set(compute_list, compute_base_uniform_set, 0);
@@ -2772,7 +2945,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 						if (!p_step_function) {
 							return false;
 						}
-						const double p = (count + p_fraction) / (atlas_slices * x_regions * y_regions);
+						const double p = (count + p_fraction) / (pass_slices * x_regions * y_regions);
 						return p_step_function(0.6 + p * 0.1, vformat(RTR("Integrate indirect lighting %d%%"), int(p * 100.0)), p_bake_userdata, false);
 					};
 					auto band_texels = [&](int p_row_ofs, int p_rows) -> double {
@@ -2798,6 +2971,11 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		bounce_pacer.print_summary("bounce");
 		// </ELIM>
 	}
+
+	// <ELIM> Without bounces the last pass is still rastered here.
+	raster_pass(0);
+	push_constant.jitter_pass = 0;
+	// </ELIM>
 
 	/* LIGHTPROBES */
 
@@ -2932,6 +3110,23 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	memdelete(rd);                        \
 	if (rcd != nullptr) {                 \
 		memdelete(rcd);                   \
+	}
+	// </ELIM>
+
+	// <ELIM>
+	if (p_bake_shadowmask) {
+		BakeError error = _decode_mask(rd, compute_shader, compute_base_uniform_set, push_constant, shadowmask_tex, atlas_size, atlas_slices);
+		if (unlikely(error != BAKE_OK)) {
+			FREE_ALL_AFTER_PROBES
+			return error;
+		}
+	}
+	if (bake_sky_visibility) {
+		BakeError error = _decode_mask(rd, compute_shader, compute_base_uniform_set, push_constant, sky_tex, atlas_size, atlas_slices);
+		if (unlikely(error != BAKE_OK)) {
+			FREE_ALL_AFTER_PROBES
+			return error;
+		}
 	}
 	// </ELIM>
 
@@ -3207,22 +3402,45 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 					Vector3(-1, 1, 0.1),
 				};
 
+				// <ELIM> The lines go where the light was rastered, and jittered passes are
+				// centred on their texels. An even supersampling factor puts chart edges
+				// on texel borders, where one line covers the texels of one side only: two
+				// more go beside it. The depth test keeps a texel from blending twice.
+				const float seam_texel_offset = jitter_passes > 1 ? 0.0f : -0.5f;
+				const bool edges_on_borders = jitter_passes > 1 && int(Math::round(p_supersampling_factor)) % 2 == 0;
+				const float side_offsets[3] = { seam_texel_offset, -0.5f, 0.5f };
+				// </ELIM>
+
 				/* step 1 use lines to blend the edges */
 				{
 					seams_push_constant.base_index = seam_offset;
 					rd->draw_list_bind_render_pipeline(draw_list, blendseams_line_raster_pipeline);
-					seams_push_constant.uv_offset[0] = (uv_offsets[0].x - 0.5f) / float(atlas_size.width);
-					seams_push_constant.uv_offset[1] = (uv_offsets[0].y - 0.5f) / float(atlas_size.height);
+					// <ELIM>
+					// seams_push_constant.uv_offset[0] = (uv_offsets[0].x - 0.5f) / float(atlas_size.width);
+					// seams_push_constant.uv_offset[1] = (uv_offsets[0].y - 0.5f) / float(atlas_size.height);
+					// </ELIM>
 					seams_push_constant.blend = uv_offsets[0].z;
 
-					rd->draw_list_set_push_constant(draw_list, &seams_push_constant, sizeof(RasterSeamsPushConstant));
-					rd->draw_list_draw(draw_list, false, 1, slice_seam_count[i] * 4);
+					// <ELIM>
+					// rd->draw_list_set_push_constant(draw_list, &seams_push_constant, sizeof(RasterSeamsPushConstant));
+					// rd->draw_list_draw(draw_list, false, 1, slice_seam_count[i] * 4);
+					for (int side = 0; side < (edges_on_borders ? 3 : 1); side++) {
+						seams_push_constant.uv_offset[0] = (uv_offsets[0].x + side_offsets[side]) / float(atlas_size.width);
+						seams_push_constant.uv_offset[1] = (uv_offsets[0].y + side_offsets[side]) / float(atlas_size.height);
+						rd->draw_list_set_push_constant(draw_list, &seams_push_constant, sizeof(RasterSeamsPushConstant));
+						rd->draw_list_draw(draw_list, false, 1, slice_seam_count[i] * 4);
+					}
+					// </ELIM>
 				}
 
 				/* step 2 use triangles to mask the interior */
 
 				{
 					seams_push_constant.base_index = triangle_offset;
+					// <ELIM>
+					seams_push_constant.uv_offset[0] = seam_texel_offset / float(atlas_size.width);
+					seams_push_constant.uv_offset[1] = seam_texel_offset / float(atlas_size.height);
+					// </ELIM>
 					rd->draw_list_bind_render_pipeline(draw_list, blendseams_triangle_raster_pipeline);
 					seams_push_constant.blend = 0; //do not draw them, just fill the z-buffer so its used as a mask
 
@@ -3235,8 +3453,12 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 
 				for (int j = 1; j < uv_offset_count; j++) {
 					seams_push_constant.base_index = seam_offset;
-					seams_push_constant.uv_offset[0] = (uv_offsets[j].x - 0.5f) / float(atlas_size.width);
-					seams_push_constant.uv_offset[1] = (uv_offsets[j].y - 0.5f) / float(atlas_size.height);
+					// <ELIM>
+					// seams_push_constant.uv_offset[0] = (uv_offsets[j].x - 0.5f) / float(atlas_size.width);
+					// seams_push_constant.uv_offset[1] = (uv_offsets[j].y - 0.5f) / float(atlas_size.height);
+					seams_push_constant.uv_offset[0] = (uv_offsets[j].x + seam_texel_offset) / float(atlas_size.width);
+					seams_push_constant.uv_offset[1] = (uv_offsets[j].y + seam_texel_offset) / float(atlas_size.height);
+					// </ELIM>
 					seams_push_constant.blend = uv_offsets[0].z;
 
 					rd->draw_list_set_push_constant(draw_list, &seams_push_constant, sizeof(RasterSeamsPushConstant));
