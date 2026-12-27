@@ -232,6 +232,9 @@ private:
 	float bounce_saturation = 1.0;
 	// Accumulated passes over sub-texel sample positions. 1 = upstream-identical.
 	int jitter_passes = 1;
+	// See set_raw_lightmap_path.
+	String raw_lightmap_path;
+	bool raw_lightmap_reused = false;
 	// </ELIM>
 	float bias = 0.0005;
 	float texel_scale = 1.0;
@@ -278,6 +281,7 @@ private:
 		float bounce_indirect_energy = 1.0;
 		float bounce_saturation = 1.0;
 		int jitter_passes = 1;
+		String raw_lightmap_path;
 		float bias = 0.0005;
 		int max_texture_size = 16384;
 		float supersampling_factor = 1.0;
@@ -441,6 +445,12 @@ public:
 	// a different position inside each texel, and the passes are averaged.
 	void set_jitter_passes(int p_passes);
 	int get_jitter_passes() const;
+	// For comparing denoiser settings: a bake saves its lighting to this file as it was
+	// traced, and the next bakes of the same meshes load it instead of tracing. They do
+	// not notice other lights or bounces. Empty = off.
+	void set_raw_lightmap_path(const String &p_path);
+	String get_raw_lightmap_path() const;
+	bool is_raw_lightmap_reused() const; // Whether the last finished bake loaded the file.
 	// </ELIM>
 	// <ELIM> The probes handed to the next bake sit on a lattice: the bake
 	// builds no tetrahedra or BSP over them and stores the lattice in the

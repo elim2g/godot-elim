@@ -400,7 +400,7 @@ void LightmapperRD::_sort_triangle_clusters(uint32_t p_cluster_size, uint32_t p_
 	}
 }
 
-Lightmapper::BakeError LightmapperRD::_blit_meshes_into_atlas(int p_max_texture_size, int p_denoiser_range, Vector<Ref<Image>> &albedo_images, Vector<Ref<Image>> &emission_images, AABB &bounds, Size2i &atlas_size, int &atlas_slices, float p_supersampling_factor, BakeStepFunc p_step_function, void *p_bake_userdata) {
+Lightmapper::BakeError LightmapperRD::_blit_meshes_into_atlas(int p_max_texture_size, int p_denoiser_range, Vector<Ref<Image>> &albedo_images, Vector<Ref<Image>> &emission_images, AABB &bounds, Size2i &atlas_size, int &atlas_slices, float p_supersampling_factor, BakeStepFunc p_step_function, void *p_bake_userdata, /* <ELIM> */ const RawLightmapFile::Layout *p_saved_layout /* </ELIM> */) {
 	Vector<Size2i> sizes;
 
 	for (int m_i = 0; m_i < mesh_instances.size(); m_i++) {
@@ -427,7 +427,10 @@ Lightmapper::BakeError LightmapperRD::_blit_meshes_into_atlas(int p_max_texture_
 	int max = nearest_power_of_2_templated(atlas_size.width);
 	max = MAX(max, nearest_power_of_2_templated(atlas_size.height));
 
-	if (max > p_max_texture_size) {
+	// <ELIM>
+	// if (max > p_max_texture_size) {
+	if (max > p_max_texture_size && !p_saved_layout) {
+		// </ELIM>
 		return BAKE_ERROR_TEXTURE_EXCEEDS_MAX_SIZE;
 	}
 
@@ -444,8 +447,22 @@ Lightmapper::BakeError LightmapperRD::_blit_meshes_into_atlas(int p_max_texture_
 	int best_atlas_memory = 0x7FFFFFFF;
 	Vector<Vector3i> best_atlas_offsets;
 
+	// <ELIM> Saved lighting is laid out for the denoiser range it was traced with, and
+	// this bake's range may pad the meshes differently.
+	if (p_saved_layout) {
+		best_atlas_size = p_saved_layout->atlas_size;
+		best_atlas_slices = p_saved_layout->atlas_slices;
+		for (const RawLightmapFile::Mesh &mesh : p_saved_layout->meshes) {
+			best_atlas_offsets.push_back(mesh.atlas_offset);
+		}
+	}
+	// </ELIM>
+
 	// Determine best texture array atlas size by bruteforce fitting.
-	while (atlas_size.x <= p_max_texture_size && atlas_size.y <= p_max_texture_size) {
+	// <ELIM>
+	// while (atlas_size.x <= p_max_texture_size && atlas_size.y <= p_max_texture_size) {
+	while (!p_saved_layout && atlas_size.x <= p_max_texture_size && atlas_size.y <= p_max_texture_size) {
+		// </ELIM>
 		Vector<Vector2i> source_sizes;
 		Vector<int> source_indices;
 		// <ELIM> Pack only atlas-baked meshes. source_indices keeps the mesh_instances
@@ -1147,6 +1164,137 @@ LightmapperRD::BakeError LightmapperRD::_pack_emitter_arcs(RenderingDevice *rd, 
 }
 // </ELIM>
 
+// <ELIM> Raw lightmaps: see Lightmapper::raw_lightmap_path.
+RawLightmapFile::Layout LightmapperRD::_raw_lightmap_layout(float p_supersampling_factor, int p_jitter_passes) const {
+	RawLightmapFile::Layout layout;
+	layout.supersampling_factor = p_supersampling_factor;
+	layout.jitter_passes = CLAMP(p_jitter_passes, 1, MAX_JITTER_PASSES);
+	layout.meshes.resize(mesh_instances.size());
+	for (uint32_t i = 0; i < layout.meshes.size(); i++) {
+		const MeshInstance &mi = mesh_instances[i];
+		RawLightmapFile::Mesh &mesh = layout.meshes[i];
+		mesh.points = mi.data.points;
+		if (!mi.trace_only) {
+			mesh.size = mi.data.albedo_on_uv2->get_size();
+			mesh.atlas_offset = Vector3i(mi.offset.x, mi.offset.y, mi.slice);
+			mesh.uv2 = mi.data.uv2;
+		}
+	}
+
+	for (const Probe &probe : probe_positions) {
+		layout.probes.push_back(Vector3(probe.position[0], probe.position[1], probe.position[2]));
+	}
+
+	return layout;
+}
+
+// True when the file holds lighting for this bake's meshes.
+bool LightmapperRD::_open_raw_lightmap(RawLightmapFile &r_file, int p_max_texture_size, float p_supersampling_factor, int p_jitter_passes) const {
+	if (!FileAccess::exists(raw_lightmap_path)) {
+		return false;
+	}
+
+	String mismatch = "it cannot be read";
+	if (r_file.open_read(raw_lightmap_path)) {
+		mismatch = RawLightmapFile::find_mismatch(r_file.layout, _raw_lightmap_layout(p_supersampling_factor, p_jitter_passes));
+		if (mismatch.is_empty() && MAX(r_file.layout.atlas_size.x, r_file.layout.atlas_size.y) > p_max_texture_size) {
+			mismatch = "its atlas is over the size limit";
+		}
+	}
+	if (mismatch.is_empty()) {
+		return true;
+	}
+
+	r_file.close();
+	WARN_PRINT(vformat("Lightmap bake: the raw lightmap \"%s\" is not from this bake (%s); tracing the light again.", raw_lightmap_path.get_file(), mismatch));
+	return false;
+}
+
+bool LightmapperRD::_load_raw_textures(RenderingDevice *rd, RawLightmapFile &p_file, const RID *p_textures) const {
+	for (int i = 0; i < RAW_TEXTURE_COUNT; i++) {
+		if (p_textures[i].is_null()) {
+			continue;
+		}
+
+		const uint32_t layers = rd->texture_get_format(p_textures[i]).array_layers;
+		for (uint32_t layer = 0; layer < layers; layer++) {
+			const Vector<uint8_t> data = p_file.read_block();
+			if (data.is_empty() || rd->texture_update(p_textures[i], layer, data) != OK) {
+				return false;
+			}
+			// Hands the staging memory back.
+			rd->submit();
+			rd->sync();
+		}
+	}
+
+	return true;
+}
+
+// A failed save costs the next bake its shortcut, not this one its result.
+void LightmapperRD::_save_raw_lightmap(RenderingDevice *rd, const RawLightmapFile::Layout &p_layout, const RID *p_textures, RID p_light_probe_buffer) const {
+	RawLightmapFile raw_lightmap;
+	raw_lightmap.layout = p_layout;
+	if (raw_lightmap.open_write(raw_lightmap_path)) {
+		for (int i = 0; i < RAW_TEXTURE_COUNT; i++) {
+			if (p_textures[i].is_null()) {
+				continue;
+			}
+
+			const uint32_t layers = rd->texture_get_format(p_textures[i]).array_layers;
+			for (uint32_t layer = 0; layer < layers; layer++) {
+				raw_lightmap.write_block(rd->texture_get_data(p_textures[i], layer));
+			}
+		}
+		if (p_light_probe_buffer.is_valid()) {
+			raw_lightmap.write_block(rd->buffer_get_data(p_light_probe_buffer));
+		}
+	}
+
+	if (!raw_lightmap.commit()) {
+		WARN_PRINT(vformat("Lightmap bake: could not save the raw lightmap \"%s\".", raw_lightmap_path));
+	}
+}
+
+// Tells stand-in samples from proper ones again (lm_compute.glsl MODE_MARK_STAND_INS),
+// from the pass whose samples are in the position and normal textures.
+LightmapperRD::BakeError LightmapperRD::_mark_stand_ins(RenderingDevice *rd, const Ref<RDShaderFile> &compute_shader, RID compute_base_uniform_set, const PushConstant &p_push_constant, bool p_is_first_pass, const RID *p_textures, RID p_position_tex, RID p_normal_tex, const Size2i &atlas_size, int atlas_slices) {
+	RID compute_shader_mark = rd->shader_create_from_spirv(compute_shader->get_spirv_stages("mark_stand_ins"));
+	ERR_FAIL_COND_V(compute_shader_mark.is_null(), BAKE_ERROR_LIGHTMAP_CANT_PRE_BAKE_MESHES); //internal check, should not happen
+	RID compute_shader_mark_pipeline = rd->compute_pipeline_create(compute_shader_mark);
+
+	Vector<RD::Uniform> uniforms;
+	for (int i = 0; i < RAW_ARC_B; i++) {
+		if (p_textures[i].is_valid()) {
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, i, p_textures[i]));
+		}
+	}
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, p_position_tex));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, p_normal_tex));
+	RID mark_uniform_set = rd->uniform_set_create(uniforms, compute_shader_mark, 1);
+
+	RD::ComputeListID compute_list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(compute_list, compute_shader_mark_pipeline);
+	rd->compute_list_bind_uniform_set(compute_list, compute_base_uniform_set, 0);
+	rd->compute_list_bind_uniform_set(compute_list, mark_uniform_set, 1);
+	// A copy: the caller's push constant is bake-global state.
+	PushConstant push_constant = p_push_constant;
+	push_constant.region_ofs[0] = 0;
+	push_constant.region_ofs[1] = 0;
+	push_constant.jitter_pass = p_is_first_pass ? 0 : 1;
+
+	for (int i = 0; i < atlas_slices; i++) {
+		push_constant.atlas_slice = i;
+		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
+		rd->compute_list_dispatch(compute_list, Math::division_round_up(atlas_size.x, 8), Math::division_round_up(atlas_size.y, 8), 1);
+	}
+	rd->compute_list_end();
+	rd->free_rid(compute_shader_mark);
+
+	return BAKE_OK;
+}
+// </ELIM>
+
 // <ELIM> Turns an accumulated mask into plain grey, in place (lm_compute.glsl
 // MODE_DECODE_MASK).
 LightmapperRD::BakeError LightmapperRD::_decode_mask(RenderingDevice *rd, const Ref<RDShaderFile> &compute_shader, RID compute_base_uniform_set, const PushConstant &p_push_constant, RID p_mask_tex, const Size2i &atlas_size, int atlas_slices) {
@@ -1339,6 +1487,12 @@ LightmapperRD::BakeError LightmapperRD::_denoise_oidn(RenderingDevice *p_rd, RID
 }
 #endif // TOOLS_ENABLED </ELIM>
 
+// <ELIM> The widest search that denoises regions of the full size, and the smallest
+// region a wider one shrinks them to.
+static constexpr int LM_DENOISE_FULL_REGION_RANGE = 4;
+static constexpr int LM_DENOISE_MIN_REGION = 32;
+// </ELIM>
+
 LightmapperRD::BakeError LightmapperRD::_denoise(RenderingDevice *p_rd, Ref<RDShaderFile> &p_compute_shader, const RID &p_compute_base_uniform_set, PushConstant &p_push_constant, RID p_source_light_tex, RID p_source_normal_tex, RID p_dest_light_tex, RID p_unocclude_tex, float p_denoiser_strength, int p_denoiser_range, const Size2i &p_atlas_size, int p_atlas_slices, bool p_bake_sh, BakeStepFunc p_step_function, void *p_bake_userdata) {
 	RID denoise_params_buffer = p_rd->uniform_buffer_create(sizeof(DenoiseParams));
 	DenoiseParams denoise_params;
@@ -1384,7 +1538,13 @@ LightmapperRD::BakeError LightmapperRD::_denoise(RenderingDevice *p_rd, Ref<RDSh
 	// We use a region with 1/4 the amount of pixels if we're denoising SH lightmaps, as
 	// all four of them are denoised in the shader in one dispatch.
 	const int user_region_size = nearest_power_of_2_templated(int(GLOBAL_GET("rendering/lightmapping/bake_performance/region_size")));
-	const int max_region_size = p_bake_sh ? user_region_size / 2 : user_region_size;
+	// <ELIM> A wide search multiplies the work per texel: shrink the region with it.
+	// const int max_region_size = p_bake_sh ? user_region_size / 2 : user_region_size;
+	int max_region_size = p_bake_sh ? user_region_size / 2 : user_region_size;
+	for (int range = p_denoiser_range; range > LM_DENOISE_FULL_REGION_RANGE && max_region_size > LM_DENOISE_MIN_REGION; range = (range + 1) / 2) {
+		max_region_size /= 2;
+	}
+	// </ELIM>
 	int x_regions = Math::division_round_up(p_atlas_size.width, max_region_size);
 	int y_regions = Math::division_round_up(p_atlas_size.height, max_region_size);
 	for (int s = 0; s < p_atlas_slices; s++) {
@@ -1638,7 +1798,17 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	Vector<Ref<Image>> albedo_images;
 	Vector<Ref<Image>> emission_images;
 
-	BakeError bake_error = _blit_meshes_into_atlas(p_max_texture_size, p_denoiser_range, albedo_images, emission_images, bounds, atlas_size, atlas_slices, p_supersampling_factor, p_step_function, p_bake_userdata);
+	// <ELIM> Raw lightmaps.
+	// BakeError bake_error = _blit_meshes_into_atlas(p_max_texture_size, p_denoiser_range, albedo_images, emission_images, bounds, atlas_size, atlas_slices, p_supersampling_factor, p_step_function, p_bake_userdata);
+	const bool use_raw_lightmap = !raw_lightmap_path.is_empty() && !p_bake_sh;
+	if (p_bake_sh && !raw_lightmap_path.is_empty()) {
+		WARN_PRINT("Lightmap bake: raw lightmaps are not supported for directional (SH) lightmaps.");
+	}
+	RawLightmapFile raw_lightmap;
+	raw_lightmap_reused = use_raw_lightmap && _open_raw_lightmap(raw_lightmap, p_max_texture_size, p_supersampling_factor, p_jitter_passes);
+
+	BakeError bake_error = _blit_meshes_into_atlas(p_max_texture_size, p_denoiser_range, albedo_images, emission_images, bounds, atlas_size, atlas_slices, p_supersampling_factor, p_step_function, p_bake_userdata, raw_lightmap_reused ? &raw_lightmap.layout : nullptr);
+	// </ELIM>
 	if (bake_error != BAKE_OK) {
 		return bake_error;
 	}
@@ -2511,8 +2681,45 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	}
 	// </ELIM>
 
+	// <ELIM> Saved lighting takes the place of the direct, bounce and probe passes.
+	const RID raw_textures[RAW_TEXTURE_COUNT] = { light_accum_tex, shadowmask_tex, sky_tex, arc_a_tex, arc_b_tex };
+	uint32_t raw_texture_mask = 0;
+	for (int i = 0; i < RAW_TEXTURE_COUNT; i++) {
+		raw_texture_mask |= raw_textures[i].is_valid() ? 1u << i : 0u;
+	}
+	if (raw_lightmap_reused && raw_lightmap.layout.textures != raw_texture_mask) {
+		WARN_PRINT("Lightmap bake: the raw lightmap was saved with other bounces, or without or with a sun; tracing the light again.");
+		raw_lightmap.close();
+		raw_lightmap_reused = false;
+	}
+	if (raw_lightmap_reused) {
+		const bool is_aborted = p_step_function && p_step_function(0.5, RTR("Loading raw lightmap"), p_bake_userdata, true);
+		if (is_aborted || !_load_raw_textures(rd, raw_lightmap, raw_textures)) {
+			FREE_TEXTURES
+			FREE_BUFFERS
+			FREE_RASTER_RESOURCES
+			FREE_COMPUTE_RESOURCES
+			FREE_DEVICE
+			ERR_FAIL_COND_V_MSG(!is_aborted, BAKE_ERROR_LIGHTMAP_CANT_PRE_BAKE_MESHES, vformat("Lightmap bake: could not load the raw lightmap \"%s\".", raw_lightmap_path));
+			return BAKE_ERROR_USER_ABORTED;
+		}
+
+		// Which samples only stand in depends on how far the denoiser looks (MODE_UNOCCLUDE).
+		const float least_reach = 2.0f * p_supersampling_factor;
+		if (jitter_passes > 1 && MAX((float)raw_lightmap.layout.denoiser_range, least_reach) != MAX((float)push_constant.denoiser_range, least_reach)) {
+			for (int p = jitter_passes - 1; p >= 0; p--) {
+				raster_pass(p);
+				_mark_stand_ins(rd, compute_shader, compute_base_uniform_set, push_constant, p == jitter_passes - 1, raw_textures, position_tex, normal_tex, atlas_size, atlas_slices);
+			}
+		}
+	}
+	// </ELIM>
+
 	/* PRIMARY (direct) LIGHT PASS */
-	{
+	// <ELIM>
+	// {
+	if (!raw_lightmap_reused) {
+		// </ELIM>
 		Vector<RD::Uniform> uniforms;
 		{
 			{
@@ -2766,7 +2973,10 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 
 	/* SECONDARY (indirect) LIGHT PASS(ES) */
 
-	if (p_bounces > 0) {
+	// <ELIM>
+	// if (p_bounces > 0) {
+	if (p_bounces > 0 && !raw_lightmap_reused) {
+		// </ELIM>
 		Vector<RD::Uniform> uniforms;
 		{
 			{
@@ -2982,7 +3192,14 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	RID light_probe_buffer;
 
 	if (probe_positions.size()) {
-		light_probe_buffer = rd->storage_buffer_create(sizeof(float) * 4 * 9 * probe_positions.size());
+		// <ELIM>
+		// light_probe_buffer = rd->storage_buffer_create(sizeof(float) * 4 * 9 * probe_positions.size());
+		Vector<uint8_t> saved_probes;
+		if (raw_lightmap_reused) {
+			saved_probes = raw_lightmap.read_block();
+		}
+		light_probe_buffer = rd->storage_buffer_create(sizeof(float) * 4 * 9 * probe_positions.size(), saved_probes);
+		// </ELIM>
 
 		if (p_step_function) {
 			if (p_step_function(0.7, RTR("Baking light probes"), p_bake_userdata, true)) {
@@ -3047,6 +3264,11 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 
 		int max_rays = GLOBAL_GET("rendering/lightmapping/bake_performance/max_rays_per_probe_pass");
 		int ray_iterations = Math::division_round_up((int32_t)push_constant.ray_count, max_rays);
+		// <ELIM>
+		if (raw_lightmap_reused) {
+			ray_iterations = 0;
+		}
+		// </ELIM>
 
 		for (int i = 0; i < ray_iterations; i++) {
 			RD::ComputeListID compute_list = rd->compute_list_begin();
@@ -3096,6 +3318,20 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		img->save_png("res://3_light_probe_" + itos(i) + ".png");
 	}
 #endif
+
+	// <ELIM>
+	if (use_raw_lightmap && !raw_lightmap_reused) {
+		RawLightmapFile::Layout layout = _raw_lightmap_layout(p_supersampling_factor, p_jitter_passes);
+		layout.atlas_size = atlas_size;
+		layout.atlas_slices = atlas_slices;
+		layout.denoiser_range = push_constant.denoiser_range;
+		layout.textures = raw_texture_mask;
+		if (p_step_function) {
+			p_step_function(0.8, RTR("Saving raw lightmap"), p_bake_userdata, true);
+		}
+		_save_raw_lightmap(rd, layout, raw_textures, light_probe_buffer);
+	}
+	// </ELIM>
 
 	// <ELIM> Teardown for a failed or aborted pass after the light probes. A bare
 	// return leaks the local RenderingDevice and everything on it.

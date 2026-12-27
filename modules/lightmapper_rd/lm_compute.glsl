@@ -10,6 +10,7 @@ pack_coeffs = "#define MODE_PACK_L1_COEFFS";
 // <ELIM> Emitter-arc layers: compose and dilate.
 pack_arcs = "#define MODE_PACK_EMITTER_ARCS";
 decode_mask = "#define MODE_DECODE_MASK";
+mark_stand_ins = "#define MODE_MARK_STAND_INS";
 // </ELIM>
 
 #[compute]
@@ -139,6 +140,21 @@ float arc_decode_log(float p_enc) {
 // <ELIM>
 #ifdef MODE_DECODE_MASK
 layout(rgba8, set = 1, binding = 0) uniform restrict image2DArray mask_image;
+#endif
+
+#ifdef MODE_MARK_STAND_INS
+layout(rgba16f, set = 1, binding = 0) uniform restrict image2DArray light_image;
+#ifdef USE_SHADOWMASK
+layout(rgba8, set = 1, binding = 1) uniform restrict image2DArray shadowmask_image;
+#endif
+#ifdef USE_SKY_VISIBILITY
+layout(rgba8, set = 1, binding = 2) uniform restrict image2DArray sky_visibility_image;
+#endif
+#ifdef USE_EMITTER_ARCS
+layout(rgba16f, set = 1, binding = 3) uniform restrict image2DArray emitter_arc_a_image;
+#endif
+layout(set = 1, binding = 4) uniform texture2DArray source_position;
+layout(set = 1, binding = 5) uniform texture2DArray source_normal;
 #endif
 
 // The RGBA8 masks accumulate over batches and passes, and an 8-bit value would lose
@@ -2355,6 +2371,37 @@ void main() {
 		if (encoded.a > 0.0) {
 			imageStore(mask_image, mask_pos, vec4(vec3(clamp(mask_decode(encoded), 0.0, 1.0)), encoded.a));
 		}
+	}
+#endif
+	// </ELIM>
+
+	// <ELIM> Saved lighting was traced with the stand-ins its own denoiser range asked for
+	// (see MODE_UNOCCLUDE). The first pass marks every texel anew, and each later one
+	// marks what it samples properly.
+#ifdef MODE_MARK_STAND_INS
+	{
+		const ivec3 mark_pos = ivec3(atlas_pos, params.atlas_slice);
+		const vec4 sample_normal = texelFetch(sampler2DArray(source_normal, linear_sampler), mark_pos, 0);
+		const float sample_alpha = texelFetch(sampler2DArray(source_position, linear_sampler), mark_pos, 0).w;
+		const bool is_sampled = length(sample_normal.xyz) >= 0.5 && sample_alpha >= 0.5;
+		const bool is_proper = is_sampled && !is_stand_in(sample_normal.w, sample_alpha);
+		vec4 light = imageLoad(light_image, mark_pos);
+		if (light.a == 0.0 || (!is_proper && params.jitter_pass > 0u)) {
+			return;
+		}
+
+		const float mark = is_proper ? 1.0 : -1.0;
+		imageStore(light_image, mark_pos, vec4(light.rgb, abs(light.a) * mark));
+#ifdef USE_SHADOWMASK
+		imageStore(shadowmask_image, mark_pos, vec4(imageLoad(shadowmask_image, mark_pos).rgb, is_proper ? 1.0 : STAND_IN_MASK_ALPHA));
+#endif
+#ifdef USE_SKY_VISIBILITY
+		imageStore(sky_visibility_image, mark_pos, vec4(imageLoad(sky_visibility_image, mark_pos).rgb, is_proper ? 1.0 : STAND_IN_MASK_ALPHA));
+#endif
+#ifdef USE_EMITTER_ARCS
+		const vec4 arc = imageLoad(emitter_arc_a_image, mark_pos);
+		imageStore(emitter_arc_a_image, mark_pos, vec4(arc.rgb, abs(arc.a) * mark));
+#endif
 	}
 #endif
 	// </ELIM>
