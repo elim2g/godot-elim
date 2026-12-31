@@ -512,6 +512,29 @@ void LightmapGI::_find_meshes_and_lights(Node *p_at_node, Vector<MeshesFound> &m
 			}
 		}
 	}
+	// A surface light on a mesh GI ignores still gives its light (see-through emitters).
+	if (mi && !collected_trace_only && mi->get_gi_mode() == GeometryInstance3D::GI_MODE_DISABLED && mi->is_visible_in_tree()) {
+		Ref<Mesh> mesh = mi->get_mesh();
+		if (mesh.is_valid()) {
+			MeshesFound mf;
+			mf.xform = get_global_transform().affine_inverse() * mi->get_global_transform();
+			mf.node_path = get_path_to(mi);
+			mf.subindex = -1;
+			mf.mesh = mesh;
+			mf.light_only = true;
+
+			bool has_surface_light = false;
+			for (int i = 0; i < mesh->get_surface_count(); i++) {
+				Ref<Material> material = mi->get_active_material(i);
+				mf.overrides.push_back(material);
+				has_surface_light = has_surface_light || LightmapSurfaceLights::is_surface_light(material);
+			}
+
+			if (has_surface_light) {
+				meshes.push_back(mf);
+			}
+		}
+	}
 	if (mi && !collected_trace_only && mi->get_gi_mode() == GeometryInstance3D::GI_MODE_STATIC && mi->is_visible_in_tree()) {
 		// </ELIM>
 		Ref<Mesh> mesh = mi->get_mesh();
@@ -1157,6 +1180,12 @@ LightmapGI::BakeError LightmapGI::_bake_prepare_internal(Node *p_from_node, Stri
 
 			MeshesFound &mf = meshes_found.write[m_i];
 
+			// <ELIM> Only the surface-light collector below reads a light-only mesh.
+			if (mf.light_only) {
+				continue;
+			}
+			// </ELIM>
+
 			Lightmapper::MeshData md;
 			// <ELIM> Trace-only mesh: traced (occludes/emits) but never atlas-baked.
 			md.trace_only = mf.trace_only;
@@ -1364,6 +1393,12 @@ LightmapGI::BakeError LightmapGI::_bake_prepare_internal(Node *p_from_node, Stri
 			mesh_data.push_back(md);
 		}
 
+		// <ELIM> Light-only meshes alone leave nothing to light.
+		if (mesh_data.is_empty()) {
+			return BAKE_ERROR_NO_MESHES;
+		}
+		// </ELIM>
+
 		// <ELIM> Surface-light islands from every emitter surface, in the
 		// lightmapper-relative frame (mf.xform) the direct pass integrates in. Run once
 		// for the whole map: fixtures group across meshes, and the vertex cap is map-wide.
@@ -1375,6 +1410,7 @@ LightmapGI::BakeError LightmapGI::_bake_prepare_internal(Node *p_from_node, Stri
 				sl_inputs.write[mfi].xform = meshes_found[mfi].xform;
 				sl_inputs.write[mfi].overrides = meshes_found[mfi].overrides;
 				sl_inputs.write[mfi].surfaces = sl_surface_arrays[mfi];
+				sl_inputs.write[mfi].light_only = meshes_found[mfi].light_only;
 			}
 			sl_surface_arrays.clear();
 			LightmapSurfaceLights::collect(sl_inputs, MAX(0.01f, bias), surface_light_islands);
@@ -2067,6 +2103,7 @@ TypedArray<Dictionary> LightmapGI::debug_get_surface_light_patches(Node *p_from_
 		sl_inputs.write[mfi].mesh = meshes_found[mfi].mesh;
 		sl_inputs.write[mfi].xform = lm_global * meshes_found[mfi].xform;
 		sl_inputs.write[mfi].overrides = meshes_found[mfi].overrides;
+		sl_inputs.write[mfi].light_only = meshes_found[mfi].light_only;
 	}
 
 	Vector<SurfaceLightIslandLight> patches;

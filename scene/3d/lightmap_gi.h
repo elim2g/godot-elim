@@ -327,6 +327,9 @@ private:
 		// <ELIM> Trace-only mesh (tnt_lightmap_trace_only): traced and rendered but
 		// owns no atlas, so it is collected without the UV2/GI_STATIC requirements.
 		bool trace_only = false;
+		// Light-only mesh: a GI_DISABLED one with a surface light. Its light is baked,
+		// but it is neither traced nor charted, so it blocks nothing.
+		bool light_only = false;
 		// </ELIM>
 	};
 

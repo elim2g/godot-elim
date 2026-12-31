@@ -69,12 +69,16 @@ struct SurfaceLightMeshInput {
 	// Arrays the caller already fetched, by surface index. Missing or empty
 	// entries are fetched by the collector (each fetch is a GPU readback).
 	LocalVector<SurfaceLightSurfaceArrays> surfaces;
+	// The mesh is not traced: none of it hides an emitter, and its own emitters
+	// shine out of both faces.
+	bool light_only = false;
 };
 
 class LightmapSurfaceLights {
 public:
 	// Bake flags of a surface's effective (override-preferred) material.
 	static uint32_t surface_bake_flags(const Ref<Material> &p_material);
+	static bool is_surface_light(const Ref<Material> &p_material);
 	// Island lights for every emitter surface of p_inputs, in their xform frame.
 	static void collect(const Vector<SurfaceLightMeshInput> &p_inputs, float p_pos_bias, Vector<SurfaceLightIslandLight> &r_islands, bool p_capture_geometry = false);
 	// Adds the islands that are not occluded; returns how many.

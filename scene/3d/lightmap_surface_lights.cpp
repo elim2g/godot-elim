@@ -82,6 +82,10 @@ uint32_t LightmapSurfaceLights::surface_bake_flags(const Ref<Material> &p_materi
 	return flags;
 }
 
+bool LightmapSurfaceLights::is_surface_light(const Ref<Material> &p_material) {
+	return (surface_bake_flags(p_material) & SURFACE_BAKE_FLAG_SURFACE_LIGHT) != 0;
+}
+
 // Quantized world vertex + undirected edge key for triangle-adjacency matching.
 // Snapping to SURFACE_LIGHT_WELD_EPS makes coincident (already-welded) verts hash
 // identically despite post-xform float error, so shared edges are found.
@@ -144,6 +148,7 @@ struct SurfaceLightIsland {
 	float max_brightness = 0.0f;
 	// </ELIM>
 	int32_t group = -1; // Emitter fixture, see the grouping pass.
+	bool two_sided = false; // From a light-only mesh: it shines out of its back too.
 	LocalVector<SurfaceLightTri> tris;
 };
 
@@ -726,6 +731,30 @@ static bool _surface_light_convex_merge_island(const LocalVector<SurfaceLightTri
 }
 // </ELIM>
 
+// p_light as seen from the back of its face: the same polygon, wound and nudged the
+// other way.
+static SurfaceLightIslandLight _surface_light_back_side(const SurfaceLightIslandLight &p_light, float p_pos_bias) {
+	const Vector3 to_back = p_light.normal * (-2.0f * p_pos_bias);
+
+	SurfaceLightIslandLight back = p_light;
+	back.normal = -p_light.normal;
+	back.pos = p_light.pos + to_back;
+
+	Vector3 *poly = back.poly_verts.ptrw();
+	for (int i = 0; i < back.poly_verts.size(); i++) {
+		poly[i] += to_back;
+	}
+	for (int i = 0; i + 2 < back.poly_verts.size(); i += 3) {
+		SWAP(poly[i + 1], poly[i + 2]);
+	}
+
+	Vector3 *dbg = back.dbg_verts.ptrw();
+	for (int i = 0; i + 2 < back.dbg_verts.size(); i += 3) {
+		SWAP(dbg[i + 1], dbg[i + 2]);
+	}
+	return back;
+}
+
 // Gathers emitter triangles, merges them into coplanar islands (union-find over
 // welded edges gated by exact coplanarity) and extracts each island's polygon: one
 // light per island, in whatever frame the input xforms are in. The bake and the
@@ -784,6 +813,11 @@ void LightmapSurfaceLights::collect(const Vector<SurfaceLightMeshInput> &p_input
 			const Vector3 *nr = normals.ptr();
 			const int *ir = index.size() ? index.ptr() : nullptr;
 			const int facecount = ir ? (index.size() / 3) : (vertices.size() / 3);
+
+			// Nothing on an untraced mesh is solid.
+			if (!is_emitter && in.light_only) {
+				continue;
+			}
 
 			if (!is_emitter) {
 				// Solid occluder: index its world-space triangles so PHASE 2 can detect an
@@ -881,6 +915,7 @@ void LightmapSurfaceLights::collect(const Vector<SurfaceLightMeshInput> &p_input
 					islands[ii].energy = island_energy;
 					// <ELIM>
 					islands[ii].max_brightness = island_max_brightness;
+					islands[ii].two_sided = in.light_only;
 					// </ELIM>
 					root_to_island.insert(root, ii);
 				} else {
@@ -1133,6 +1168,13 @@ void LightmapSurfaceLights::collect(const Vector<SurfaceLightMeshInput> &p_input
 			occluded_islands++;
 		}
 		r_islands.push_back(light);
+
+		// An occluded island is dropped whole: a pool gives its light through its
+		// surface, not again from every wall it touches.
+		if (isl.two_sided && !light.occluded) {
+			r_islands.push_back(_surface_light_back_side(light, p_pos_bias));
+			total_poly_verts += (uint32_t)light.poly_verts.size();
+		}
 	}
 
 	// Diagnostics (bake only; the debug hook may run per-frame so it stays quiet).
