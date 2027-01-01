@@ -224,6 +224,20 @@ public:
 	BakeStart start_from = BAKE_START_DIRECT;
 	BakeStart started_from = BAKE_START_DIRECT; // Where the last bake() did start.
 
+	// How the light is sampled. The defaults are the plain bake.
+	struct Sampling {
+		// Ray directions and points on area lights spread evenly over all passes of a
+		// texel, instead of at random: less noise from as many rays.
+		bool even_rays = false;
+		// Per texel and pass; 0 takes the project settings'.
+		int bounce_rays = 0;
+		int area_light_rays = 0;
+		// Above 0, with even_rays: an area light gets a ray per this much irradiance it
+		// would bring unshadowed, area_light_rays at most.
+		float area_light_ray_irradiance = 0.0f;
+	};
+	Sampling sampling;
+
 	// What the last bake() spent its time on, in order.
 	struct Phase {
 		String name;

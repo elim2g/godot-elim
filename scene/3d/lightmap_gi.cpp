@@ -1645,6 +1645,7 @@ void LightmapGI::_bake_gpu_internal(BakeState &p_state, Lightmapper::BakeStepFun
 
 	p_state.lightmapper->light_steps_path = p_state.light_steps_path;
 	p_state.lightmapper->start_from = Lightmapper::BakeStart(p_state.bake_start);
+	p_state.lightmapper->sampling = p_state.sampling;
 	p_state.gpu_err = p_state.lightmapper->bake(Lightmapper::BakeQuality(p_state.quality), p_state.use_denoiser, p_state.denoiser_strength, p_state.denoiser_range, p_state.bounces,
 			p_state.bounce_indirect_energy, p_state.bias, p_state.max_texture_size, p_state.directional, p_state.shadowmask_mode != LightmapGIData::SHADOWMASK_MODE_NONE, p_state.use_texture_for_bounces,
 			Lightmapper::GenerateProbes(p_state.gen_probes), p_state.environment_image, p_state.environment_transform, _lightmap_bake_step_function, &bsud, p_state.exposure_normalization, p_state.supersampling_factor,
@@ -1662,6 +1663,7 @@ void LightmapGI::_snapshot_bake_params(BakeState &r_state) const {
 	r_state.jitter_passes = jitter_passes;
 	r_state.light_steps_path = light_steps_path;
 	r_state.bake_start = bake_start;
+	r_state.sampling = sampling;
 	r_state.bias = bias;
 	r_state.max_texture_size = max_texture_size;
 	r_state.supersampling_factor = supersampling_enabled ? supersampling_factor : 1.0f;
@@ -2413,6 +2415,13 @@ LightmapGI::BakeStart LightmapGI::get_last_bake_start() const {
 	return last_bake_start;
 }
 
+void LightmapGI::set_sampling(bool p_even_rays, int p_bounce_rays, int p_area_light_rays, float p_area_light_ray_irradiance) {
+	sampling.even_rays = p_even_rays;
+	sampling.bounce_rays = CLAMP(p_bounce_rays, 0, 8192);
+	sampling.area_light_rays = CLAMP(p_area_light_rays, 0, 256);
+	sampling.area_light_ray_irradiance = MAX(p_area_light_ray_irradiance, 0.0f);
+}
+
 Dictionary LightmapGI::get_bake_phases() const {
 	return bake_phases.duplicate();
 }
@@ -2563,6 +2572,7 @@ void LightmapGI::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_bake_start", "start"), &LightmapGI::set_bake_start);
 	ClassDB::bind_method(D_METHOD("get_bake_start"), &LightmapGI::get_bake_start);
 	ClassDB::bind_method(D_METHOD("get_last_bake_start"), &LightmapGI::get_last_bake_start);
+	ClassDB::bind_method(D_METHOD("set_sampling", "even_rays", "bounce_rays", "area_light_rays", "area_light_ray_irradiance"), &LightmapGI::set_sampling);
 	ClassDB::bind_method(D_METHOD("get_bake_phases"), &LightmapGI::get_bake_phases);
 	// </ELIM>
 	// <ELIM> Probes on a lattice.

@@ -639,6 +639,36 @@ vec3 generate_sphere_uniform_direction(inout uint noise) {
 	return vec3(sin(phi) * cos(theta), sin(phi) * sin(theta), cos(phi));
 }
 
+// <ELIM> Evenly spread points: every texel takes one low-discrepancy sequence (R2), moved
+// by an offset of its own, and goes on with it from pass to pass.
+vec2 even_point(uvec2 p_offset, uint p_index) {
+	const uvec2 R2_STEP = uvec2(3242174889u, 2447445414u); // 2^32 over the plastic number, and over its square.
+	return min(vec2(p_offset + p_index * R2_STEP) / 4294967296.0, vec2(0.99999994));
+}
+
+uvec2 even_offset(uint p_seed) {
+	const uint first = hash(p_seed);
+	return uvec2(first, hash(first));
+}
+
+// Where the light trace_direct_light is asked for next starts in the sequence of even_point.
+uvec2 area_light_offset = uvec2(0u);
+
+// 0 to 1, spread evenly over the passes.
+float pass_offset(uint p_seed) {
+	return fract(float(p_seed >> 8u) / 16777216.0 + float(params.jitter_pass) * 0.6180339887);
+}
+
+vec3 cosine_ray_dir(vec3 p_normal, vec2 p_point) {
+	const vec3 v0 = abs(p_normal.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+	const vec3 tangent = normalize(cross(v0, p_normal));
+	const vec3 bitangent = normalize(cross(tangent, p_normal));
+	const float radius = sqrt(p_point.x);
+	const float angle = p_point.y * 2.0 * PI;
+	return mat3(tangent, bitangent, p_normal) * vec3(radius * cos(angle), radius * sin(angle), sqrt(1.0 - p_point.x));
+}
+// </ELIM>
+
 vec3 generate_ray_dir_from_normal(vec3 normal, inout uint noise) {
 	vec3 v0 = abs(normal.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
 	vec3 tangent = normalize(cross(v0, normal));
@@ -1012,6 +1042,77 @@ void trace_direct_light(vec3 p_position, vec3 p_normal, uint p_light_index, bool
 		vec3 poly_aux = p_normal.y < 0.777 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
 		vec3 poly_tangent = normalize(cross(p_normal, poly_aux));
 		vec3 poly_bitan = normalize(cross(p_normal, poly_tangent));
+
+#if defined(MODE_DIRECT_LIGHT) && defined(USE_EVEN_RAYS)
+		// Evenly spread: the rays split the contribution into equal shares, each ray goes to
+		// the triangle its share falls in, and all weigh the same. The shares move from pass
+		// to pass, so a triangle too small for a ray in one gets it in another.
+		if (p_soft_shadowing) {
+			// Further along the chain of hashes the offset is from: what moves with the points
+			// on the light would favour some of them.
+			const uint share_seed = hash(area_light_offset.y);
+			const float share_ofs = pass_offset(share_seed);
+			float trace_chance = 1.0;
+			uint first_ray = 0u;
+#ifdef AREA_LIGHT_RAY_IRRADIANCE
+			// As many rays as the light can bring, and one now and then when that is less
+			// than a ray's worth, which then stands for the times there is none.
+			const float worth = dot(light_data.color.rgb, vec3(0.2126, 0.7152, 0.0722)) * light_data.energy * poly_irr / AREA_LIGHT_RAY_IRRADIANCE;
+			uint least_rays = 1u;
+#ifdef USE_EMITTER_ARCS
+			// A texel's emitter arc is that of its strongest light in the first pass, which
+			// takes a few rays for each to tell.
+			const uint ARC_RAYS = 4u;
+			if (params.jitter_pass == 0u) {
+				least_rays = min(ARC_RAYS, vis_rays);
+			} else {
+				first_ray += ARC_RAYS;
+			}
+#endif
+			vis_rays = uint(clamp(ceil(worth), float(least_rays), float(vis_rays)));
+			trace_chance = least_rays > 1u ? 1.0 : min(worth, 1.0);
+			if (pass_offset(hash(share_seed)) >= trace_chance) {
+				return;
+			}
+#endif
+			first_ray += params.jitter_pass * vis_rays;
+			float share_sum = 0.0;
+			uint ray = 0u;
+			float vis_sum = 0.0;
+			vec3 color_sum = vec3(0.0);
+			for (uint t = 0u; t < poly_tri_count && ray < vis_rays; t++) {
+				share_sum += max(dot(surface_light_tri_irradiance(poly_base, t, p_position, p_normal), p_normal), 0.0) / irr_pos * float(vis_rays);
+				if (float(ray) + share_ofs >= share_sum) {
+					continue;
+				}
+				const vec3 pa = poly_verts.data[poly_base + t * 3u + 0u].xyz;
+				const vec3 pb = poly_verts.data[poly_base + t * 3u + 1u].xyz;
+				const vec3 pc = poly_verts.data[poly_base + t * 3u + 2u].xyz;
+				for (; ray < vis_rays && float(ray) + share_ofs < share_sum; ray++) {
+					const vec2 disk_sample = (halton_map[(first_ray + ray) % uint(AA_SAMPLES)] - vec2(0.5)) * poly_aa_jitter;
+					const vec3 origin = p_position - disk_sample.x * poly_tangent - disk_sample.y * poly_bitan;
+					const vec2 point = even_point(area_light_offset, first_ray + ray);
+					const float r1 = sqrt(point.x);
+					const vec3 target = pa * (1.0 - r1) + pb * (r1 * (1.0 - point.y)) + pc * (r1 * point.y);
+					vec3 sample_color;
+					const float sample_vis = trace_shadow_transmittance(origin, target, skip_sky, light_data.color.rgb, sample_color);
+					vis_sum += sample_vis;
+					// Weighed by its ray: what stops a ray has tinted its colour too.
+					color_sum += sample_vis * sample_color;
+				}
+			}
+			if (ray == 0u) {
+				return;
+			}
+			r_light_dir = normalize(e_vec);
+			r_shadow = vis_sum / float(ray);
+			r_light = light_data.energy * poly_irr * color_sum / (float(ray) * trace_chance);
+#ifdef USE_EMITTER_ARCS
+			arc_spec_scale = min(length(e_vec) / poly_irr, 64.0);
+#endif
+			return;
+		}
+#endif
 
 		float e_cum = 0.0;
 		uint rays_used = 0u;
@@ -1651,6 +1752,9 @@ void main() {
 	// for (uint i = 0; i < bake_params.light_count; i++) {
 	for (uint i = params.light_from; i < params.light_to; i++) {
 		uint noise = jitter_seed(random_seed(ivec3(atlas_pos, 43573547 + int(i))));
+#ifdef USE_EVEN_RAYS
+		area_light_offset = even_offset(random_seed(ivec3(atlas_pos, 43573547 + int(i))));
+#endif
 	// </ELIM>
 		vec3 light;
 		vec3 light_dir;
@@ -1979,6 +2083,9 @@ void main() {
 		// </ELIM>
 		vec3 ray_dir = generate_ray_dir_from_normal(normal, noise);
 		// <ELIM>
+#ifdef USE_EVEN_RAYS
+		ray_dir = cosine_ray_dir(normal, even_point(even_offset(random_seed(ivec3(atlas_pos, 0x5EED))), i));
+#endif
 		// vec3 light = trace_indirect_light(position, ray_dir, noise, texel_size_world_space);
 		bool sky_seen;
 		vec3 light = trace_indirect_light(position, ray_dir, noise, texel_size_world_space, sky_seen);

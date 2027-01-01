@@ -244,6 +244,8 @@ private:
 	String light_steps_path;
 	BakeStart bake_start = BAKE_START_DIRECT;
 	BakeStart last_bake_start = BAKE_START_DIRECT;
+	// See set_sampling.
+	Lightmapper::Sampling sampling;
 	Dictionary bake_phases;
 	// </ELIM>
 	float bias = 0.0005;
@@ -293,6 +295,7 @@ private:
 		int jitter_passes = 1;
 		String light_steps_path;
 		BakeStart bake_start = BAKE_START_DIRECT;
+		Lightmapper::Sampling sampling;
 		float bias = 0.0005;
 		int max_texture_size = 16384;
 		float supersampling_factor = 1.0;
@@ -470,6 +473,9 @@ public:
 	void set_bake_start(BakeStart p_start);
 	BakeStart get_bake_start() const;
 	BakeStart get_last_bake_start() const; // Where the last finished bake did start.
+	// How the next bakes sample their light; see Lightmapper::Sampling. The defaults, false
+	// and zeros, are the plain bake.
+	void set_sampling(bool p_even_rays, int p_bounce_rays, int p_area_light_rays, float p_area_light_ray_irradiance);
 	// Phase name -> seconds the last finished bake spent in it on the GPU thread, in order.
 	Dictionary get_bake_phases() const;
 	// </ELIM>

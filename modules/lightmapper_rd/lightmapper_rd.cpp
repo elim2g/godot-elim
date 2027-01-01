@@ -2671,6 +2671,12 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	if (jitter_passes > 1) {
 		defines += "\n#define USE_JITTERED_PASSES\n";
 	}
+	if (sampling.even_rays) {
+		defines += "\n#define USE_EVEN_RAYS\n";
+		if (sampling.area_light_ray_irradiance > 0.0f) {
+			defines += "\n#define AREA_LIGHT_RAY_IRRADIANCE float(" + String::num(sampling.area_light_ray_irradiance, 8) + ")\n";
+		}
+	}
 	if (use_light_groups) {
 		defines += "\n#define USE_LIGHT_GROUPS\n";
 		defines += "\n#define LIGHT_GROUP_SLICES " + itos(atlas_slices) + "\n";
@@ -2744,6 +2750,9 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	push_constant.denoiser_range = p_use_denoiser ? p_denoiser_range : 1.0;
 	// <ELIM> Visibility rays per texel for analytic area-poly surface lights.
 	push_constant.surface_light_vis_rays = CLAMP(int(GLOBAL_GET("rendering/lightmapping/bake_quality/surface_light_visibility_rays")), 1, 256);
+	if (sampling.area_light_rays > 0) {
+		push_constant.surface_light_vis_rays = sampling.area_light_rays;
+	}
 	// </ELIM>
 
 	/* UNOCCLUDE */
@@ -3198,6 +3207,9 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	// if (p_bounces > 0) {
 	if (p_bounces > 0 && started_from != BAKE_START_DENOISER) {
 		_begin_phase("Bounced light");
+		if (sampling.bounce_rays > 0) {
+			push_constant.ray_count = sampling.bounce_rays; // The direct light's shadows keep the quality's.
+		}
 		// </ELIM>
 		Vector<RD::Uniform> uniforms;
 		{
