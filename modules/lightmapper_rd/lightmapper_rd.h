@@ -416,6 +416,35 @@ class LightmapperRD : public Lightmapper {
 	void _save_raw_lightmap(RenderingDevice *rd, const RawLightmapFile::Layout &p_layout, const RID *p_textures, RID p_light_probe_buffer) const;
 	BakeError _mark_stand_ins(RenderingDevice *rd, const Ref<RDShaderFile> &compute_shader, RID compute_base_uniform_set, const PushConstant &p_push_constant, bool p_is_first_pass, const RID *p_textures, RID p_position_tex, RID p_normal_tex, const Size2i &atlas_size, int atlas_slices);
 	BakeError _decode_mask(RenderingDevice *rd, const Ref<RDShaderFile> &compute_shader, RID compute_base_uniform_set, const PushConstant &p_push_constant, RID p_mask_tex, const Size2i &atlas_size, int atlas_slices);
+
+	// The kinds of light whose shares are kept apart for Lightmapper::light_steps_path.
+	// Values must match LIGHT_GROUP_* in lm_compute.glsl.
+	enum LightGroup {
+		LIGHT_GROUP_SUN,
+		LIGHT_GROUP_POINTS, // Omni and spot lights.
+		LIGHT_GROUP_AREAS,
+		LIGHT_GROUP_DIRECT_COUNT,
+		LIGHT_GROUP_SKY = LIGHT_GROUP_DIRECT_COUNT, // Bounced only: the sky, and glowing surfaces that are no area light.
+		LIGHT_GROUP_INDIRECT_COUNT,
+	};
+	// The steps saved there, in bake order.
+	enum LightStep {
+		LIGHT_STEP_DIRECT_GROUPS, // One per direct group.
+		LIGHT_STEP_DIRECT = LIGHT_STEP_DIRECT_GROUPS + LIGHT_GROUP_DIRECT_COUNT,
+		LIGHT_STEP_INDIRECT_GROUPS, // One per indirect group.
+		LIGHT_STEP_TRACED = LIGHT_STEP_INDIRECT_GROUPS + LIGHT_GROUP_INDIRECT_COUNT,
+		LIGHT_STEP_DENOISED,
+		LIGHT_STEP_SEAMS,
+		LIGHT_STEP_COUNT,
+	};
+	static LightGroup _light_group(LightType p_type);
+	void _save_light_step(RenderingDevice *rd, LightStep p_step, RID p_tex, const Size2i &p_atlas_size, int p_atlas_slices);
+
+	// Ends the phase before it. Saving steps is timed as a phase of its own.
+	void _begin_phase(const String &p_name);
+	void _end_phase();
+	uint64_t phase_started_usec = 0;
+	uint64_t light_steps_usec = 0;
 	// </ELIM>
 
 	BakeError _dilate(RenderingDevice *rd, Ref<RDShaderFile> &compute_shader, RID &compute_base_uniform_set, PushConstant &push_constant, RID &source_light_tex, RID &dest_light_tex, const Size2i &atlas_size, int atlas_slices);

@@ -214,6 +214,18 @@ public:
 	// writes it. Empty: neither.
 	String raw_lightmap_path;
 	bool raw_lightmap_reused = false; // Whether the last bake() started from the file.
+
+	// A folder that gets the light as it stands after each step of the bake, and each
+	// kind of light's share of it: one Image per step and atlas slice. The bake itself
+	// is the same with or without it. Empty: off.
+	String light_steps_path;
+
+	// What the last bake() spent its time on, in order.
+	struct Phase {
+		String name;
+		uint64_t usec = 0;
+	};
+	Vector<Phase> phases;
 	// </ELIM>
 	virtual BakeError bake(BakeQuality p_quality, bool p_use_denoiser, float p_denoiser_strength, int p_denoiser_range, int p_bounces, float p_bounce_indirect_energy, float p_bias, int p_max_texture_size, bool p_bake_sh, bool p_bake_shadowmask, bool p_texture_for_bounces, GenerateProbes p_generate_probes, const Ref<Image> &p_environment_panorama, const Basis &p_environment_transform, BakeStepFunc p_step_function = nullptr, void *p_step_userdata = nullptr, float p_exposure_normalization = 1.0, float p_supersampling_factor = 1.0, /* <ELIM> */ float p_bounce_saturation = 1.0f, int p_jitter_passes = 1 /* </ELIM> */) = 0;
 

@@ -37,6 +37,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
+#include "core/io/resource_saver.h" // <ELIM> Light steps. </ELIM>
 #include "core/math/geometry_2d.h"
 #include "core/os/os.h" // <ELIM> Dispatch timing. </ELIM>
 #ifdef TOOLS_ENABLED // <ELIM> OIDN denoising is editor-only; runtime bakes use JNLM.
@@ -1256,6 +1257,62 @@ void LightmapperRD::_save_raw_lightmap(RenderingDevice *rd, const RawLightmapFil
 	}
 }
 
+// Light steps: see Lightmapper::light_steps_path.
+LightmapperRD::LightGroup LightmapperRD::_light_group(LightType p_type) {
+	switch (p_type) {
+		case LIGHT_TYPE_DIRECTIONAL:
+			return LIGHT_GROUP_SUN;
+		case LIGHT_TYPE_AREA_POLY:
+			return LIGHT_GROUP_AREAS;
+		default:
+			return LIGHT_GROUP_POINTS;
+	}
+}
+
+// A failed save costs the step, not the bake.
+void LightmapperRD::_save_light_step(RenderingDevice *rd, LightStep p_step, RID p_tex, const Size2i &p_atlas_size, int p_atlas_slices) {
+	static const char *STEP_NAMES[LIGHT_STEP_COUNT] = {
+		"direct-sun",
+		"direct-points",
+		"direct-areas",
+		"direct",
+		"indirect-sun",
+		"indirect-points",
+		"indirect-areas",
+		"indirect-sky",
+		"traced",
+		"denoised",
+		"seams",
+	};
+
+	const uint64_t from_usec = OS::get_singleton()->get_ticks_usec();
+	for (int slice = 0; slice < p_atlas_slices; slice++) {
+		const Ref<Image> image = Image::create_from_data(p_atlas_size.width, p_atlas_size.height, false, Image::FORMAT_RGBAH, rd->texture_get_data(p_tex, slice));
+		const String path = light_steps_path.path_join(vformat("%02d-%s.%d.res", (int)p_step + 1, STEP_NAMES[p_step], slice));
+		if (ResourceSaver::save(image, path) != OK) {
+			WARN_PRINT(vformat("Lightmap bake: could not save the light step \"%s\".", path));
+		}
+	}
+
+	const uint64_t spent_usec = OS::get_singleton()->get_ticks_usec() - from_usec;
+	light_steps_usec += spent_usec;
+	phase_started_usec += spent_usec;
+}
+
+void LightmapperRD::_begin_phase(const String &p_name) {
+	_end_phase();
+	Phase phase;
+	phase.name = p_name;
+	phases.push_back(phase);
+	phase_started_usec = OS::get_singleton()->get_ticks_usec();
+}
+
+void LightmapperRD::_end_phase() {
+	if (!phases.is_empty()) {
+		phases.write[phases.size() - 1].usec = OS::get_singleton()->get_ticks_usec() - phase_started_usec;
+	}
+}
+
 // Tells stand-in samples from proper ones again (lm_compute.glsl MODE_MARK_STAND_INS),
 // from the pass whose samples are in the position and normal textures.
 LightmapperRD::BakeError LightmapperRD::_mark_stand_ins(RenderingDevice *rd, const Ref<RDShaderFile> &compute_shader, RID compute_base_uniform_set, const PushConstant &p_push_constant, bool p_is_first_pass, const RID *p_textures, RID p_position_tex, RID p_normal_tex, const Size2i &atlas_size, int atlas_slices) {
@@ -1787,6 +1844,9 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	// <ELIM>
 	emitter_arcs = false;
 	sky_visibility_textures.clear();
+	phases.clear();
+	light_steps_usec = 0;
+	_begin_phase("Setup");
 	// </ELIM>
 	int grid_size = 128;
 
@@ -1930,6 +1990,9 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	RID sky_tex2;
 	// Each capped light-surface class's luminance across light batches.
 	RID light_cap_tex;
+	// Light steps: each light group's direct and bounced light, atlas_slices layers per group.
+	RID direct_groups_tex;
+	RID indirect_groups_tex;
 	// </ELIM>
 
 	// <ELIM> Also frees the emitter-arc textures that were created. Every free is
@@ -1966,7 +2029,9 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	_free_if_valid(rd, arc_out_b_tex);         \
 	_free_if_valid(rd, sky_tex);               \
 	_free_if_valid(rd, sky_tex2);              \
-	_free_if_valid(rd, light_cap_tex);
+	_free_if_valid(rd, light_cap_tex);         \
+	_free_if_valid(rd, direct_groups_tex);     \
+	_free_if_valid(rd, indirect_groups_tex);
 
 #define FREE_DEVICE           \
 	memdelete(rd);            \
@@ -2099,6 +2164,47 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 			FREE_DEVICE
 			ERR_PRINT(vformat("Lightmap bake: the GPU could not allocate the %dx%d atlas (%d slice(s)).", atlas_size.width, atlas_size.height, atlas_slices));
 			return BAKE_ERROR_OUT_OF_GPU_MEMORY;
+		}
+	}
+
+	// Light steps. The groups need light that is traced now, in one layer per slice, and
+	// bounces that read it from the texture.
+	const bool save_light_steps = !light_steps_path.is_empty() && !p_bake_sh;
+	if (p_bake_sh && !light_steps_path.is_empty()) {
+		WARN_PRINT("Lightmap bake: light steps are not supported for directional (SH) lightmaps.");
+	}
+	bool use_light_groups = save_light_steps && !raw_lightmap_reused && p_texture_for_bounces;
+	bool has_light_group[LIGHT_GROUP_INDIRECT_COUNT] = {};
+	has_light_group[LIGHT_GROUP_SKY] = true;
+	// Bounces can see another amount of a light than the lightmap does. Then the light they
+	// see has layers of its own, after the others.
+	int light_group_bounce_first = 0;
+	for (const Light &l : lights) {
+		has_light_group[_light_group((LightType)l.type)] = true;
+		if (!l.static_bake || l.indirect_energy != 1.0f) {
+			light_group_bounce_first = LIGHT_GROUP_DIRECT_COUNT;
+		}
+	}
+	if (use_light_groups) {
+		RD::TextureFormat tf = rd->texture_get_format(light_source_tex);
+		tf.array_layers = atlas_slices * (light_group_bounce_first + LIGHT_GROUP_DIRECT_COUNT);
+		direct_groups_tex = rd->texture_create(tf, RD::TextureView());
+		if (p_bounces > 0) {
+			tf.array_layers = atlas_slices * LIGHT_GROUP_INDIRECT_COUNT;
+			indirect_groups_tex = rd->texture_create(tf, RD::TextureView());
+		}
+		if (direct_groups_tex.is_null() || (p_bounces > 0 && indirect_groups_tex.is_null())) {
+			WARN_PRINT("Lightmap bake: not enough GPU memory to keep the kinds of light apart; their light steps are left out.");
+			_free_if_valid(rd, direct_groups_tex);
+			_free_if_valid(rd, indirect_groups_tex);
+			direct_groups_tex = RID();
+			indirect_groups_tex = RID();
+			use_light_groups = false;
+		} else {
+			rd->texture_clear(direct_groups_tex, Color(0, 0, 0, 0), 0, 1, 0, atlas_slices * (light_group_bounce_first + LIGHT_GROUP_DIRECT_COUNT));
+			if (p_bounces > 0) {
+				rd->texture_clear(indirect_groups_tex, Color(0, 0, 0, 0), 0, 1, 0, atlas_slices * LIGHT_GROUP_INDIRECT_COUNT);
+			}
 		}
 	}
 	// </ELIM>
@@ -2484,6 +2590,11 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	if (jitter_passes > 1) {
 		defines += "\n#define USE_JITTERED_PASSES\n";
 	}
+	if (use_light_groups) {
+		defines += "\n#define USE_LIGHT_GROUPS\n";
+		defines += "\n#define LIGHT_GROUP_SLICES " + itos(atlas_slices) + "\n";
+		defines += "\n#define LIGHT_GROUP_BOUNCE_FIRST " + itos(light_group_bounce_first) + "\n";
+	}
 	// </ELIM>
 
 	compute_shader.instantiate();
@@ -2713,12 +2824,36 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 			}
 		}
 	}
+
+	// Saves a step as it would look on the map: its chart gutters are filled first, into
+	// the light texture that is free at the time. Steps after that pass are saved as they are.
+	auto save_light_step = [&](LightStep p_step, RID p_tex) {
+		if (!save_light_steps) {
+			return;
+		}
+		PushConstant dilate_push_constant = push_constant;
+		if (_dilate(rd, compute_shader, compute_base_uniform_set, dilate_push_constant, p_tex, light_accum_tex2, atlas_size, atlas_slices) != BAKE_OK) {
+			return;
+		}
+		rd->submit();
+		rd->sync();
+		_save_light_step(rd, p_step, light_accum_tex2, atlas_size, atlas_slices);
+	};
+	auto save_light_group = [&](LightStep p_first_step, int p_group, RID p_groups_tex) {
+		if (!has_light_group[p_group]) {
+			return;
+		}
+		RID group_tex = rd->texture_create_shared_from_slice(RD::TextureView(), p_groups_tex, p_group * atlas_slices, 0, 1, RD::TEXTURE_SLICE_2D_ARRAY, atlas_slices);
+		save_light_step(LightStep(p_first_step + p_group), group_tex);
+		rd->free_rid(group_tex);
+	};
 	// </ELIM>
 
 	/* PRIMARY (direct) LIGHT PASS */
 	// <ELIM>
 	// {
 	if (!raw_lightmap_reused) {
+		_begin_phase("Direct light");
 		// </ELIM>
 		Vector<RD::Uniform> uniforms;
 		{
@@ -2783,6 +2918,13 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
 				u.binding = 8;
 				u.append_id(light_cap_tex);
+				uniforms.push_back(u);
+			}
+			if (use_light_groups) {
+				RD::Uniform u;
+				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+				u.binding = 9;
+				u.append_id(direct_groups_tex);
 				uniforms.push_back(u);
 			}
 			// </ELIM>
@@ -2951,6 +3093,12 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		}
 		// <ELIM>
 		direct_pacer.print_summary("direct");
+		if (use_light_groups) {
+			for (int group = 0; group < LIGHT_GROUP_DIRECT_COUNT; group++) {
+				save_light_group(LIGHT_STEP_DIRECT_GROUPS, group, direct_groups_tex);
+			}
+		}
+		save_light_step(LIGHT_STEP_DIRECT, light_accum_tex);
 		// </ELIM>
 	}
 
@@ -2976,6 +3124,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	// <ELIM>
 	// if (p_bounces > 0) {
 	if (p_bounces > 0 && !raw_lightmap_reused) {
+		_begin_phase("Bounced light");
 		// </ELIM>
 		Vector<RD::Uniform> uniforms;
 		{
@@ -3028,6 +3177,18 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
 				u.binding = 6;
 				u.append_id(sky_tex);
+				uniforms.push_back(u);
+			}
+			if (use_light_groups) {
+				RD::Uniform u;
+				u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+				u.binding = 7;
+				u.append_id(direct_groups_tex);
+				uniforms.push_back(u);
+				u.uniform_type = RD::UNIFORM_TYPE_IMAGE;
+				u.binding = 8;
+				u.clear_ids();
+				u.append_id(indirect_groups_tex);
 				uniforms.push_back(u);
 			}
 			// </ELIM>
@@ -3179,12 +3340,24 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		}
 		// <ELIM>
 		bounce_pacer.print_summary("bounce");
+		if (use_light_groups) {
+			for (int group = 0; group < LIGHT_GROUP_INDIRECT_COUNT; group++) {
+				save_light_group(LIGHT_STEP_INDIRECT_GROUPS, group, indirect_groups_tex);
+			}
+		}
 		// </ELIM>
 	}
 
 	// <ELIM> Without bounces the last pass is still rastered here.
 	raster_pass(0);
 	push_constant.jitter_pass = 0;
+
+	save_light_step(LIGHT_STEP_TRACED, light_accum_tex);
+	_free_if_valid(rd, direct_groups_tex);
+	direct_groups_tex = RID();
+	_free_if_valid(rd, indirect_groups_tex);
+	indirect_groups_tex = RID();
+	_begin_phase("Light probes");
 	// </ELIM>
 
 	/* LIGHTPROBES */
@@ -3331,6 +3504,7 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		}
 		_save_raw_lightmap(rd, layout, raw_textures, light_probe_buffer);
 	}
+	_begin_phase("Denoise");
 	// </ELIM>
 
 	// <ELIM> Teardown for a failed or aborted pass after the light probes. A bare
@@ -3457,6 +3631,13 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	}
 
 	/* DILATE */
+
+	// <ELIM>
+	if (p_use_denoiser) {
+		save_light_step(LIGHT_STEP_DENOISED, light_accum_tex);
+	}
+	_begin_phase("Dilate and seams");
+	// </ELIM>
 
 	{
 		SWAP(light_accum_tex, light_accum_tex2);
@@ -3720,6 +3901,13 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 		p_step_function(0.9, RTR("Retrieving textures"), p_bake_userdata, true);
 	}
 
+	// <ELIM>
+	_begin_phase("Read back");
+	if (save_light_steps) {
+		_save_light_step(rd, LIGHT_STEP_SEAMS, light_accum_tex, atlas_size, atlas_slices);
+	}
+	// </ELIM>
+
 	for (int i = 0; i < atlas_slices * (p_bake_sh ? 4 : 1); i++) {
 		Vector<uint8_t> s = rd->texture_get_data(light_accum_tex, i);
 		Ref<Image> img = Image::create_from_data(atlas_size.width, atlas_size.height, false, Image::FORMAT_RGBAH, s);
@@ -3785,6 +3973,16 @@ LightmapperRD::BakeError LightmapperRD::bake(BakeQuality p_quality, bool p_use_d
 	if (rcd != nullptr) {
 		memdelete(rcd);
 	}
+
+	// <ELIM>
+	_end_phase();
+	if (light_steps_usec > 0) {
+		Phase phase;
+		phase.name = "Saving light steps";
+		phase.usec = light_steps_usec;
+		phases.push_back(phase);
+	}
+	// </ELIM>
 
 	return BAKE_OK;
 }

@@ -235,6 +235,9 @@ private:
 	// See set_raw_lightmap_path.
 	String raw_lightmap_path;
 	bool raw_lightmap_reused = false;
+	// See set_light_steps_path.
+	String light_steps_path;
+	Dictionary bake_phases;
 	// </ELIM>
 	float bias = 0.0005;
 	float texel_scale = 1.0;
@@ -282,6 +285,7 @@ private:
 		float bounce_saturation = 1.0;
 		int jitter_passes = 1;
 		String raw_lightmap_path;
+		String light_steps_path;
 		float bias = 0.0005;
 		int max_texture_size = 16384;
 		float supersampling_factor = 1.0;
@@ -454,6 +458,13 @@ public:
 	void set_raw_lightmap_path(const String &p_path);
 	String get_raw_lightmap_path() const;
 	bool is_raw_lightmap_reused() const; // Whether the last finished bake loaded the file.
+	// For looking into a bake: an existing folder that gets the light after each step of
+	// the next bakes, and the share of each kind of light, as one Image file per step and
+	// atlas slice ("<order>-<step>.<slice>.res"). It does not change the bake. Empty = off.
+	void set_light_steps_path(const String &p_path);
+	String get_light_steps_path() const;
+	// Phase name -> seconds the last finished bake spent in it on the GPU thread, in order.
+	Dictionary get_bake_phases() const;
 	// </ELIM>
 	// <ELIM> The probes handed to the next bake sit on a lattice: the bake
 	// builds no tetrahedra or BSP over them and stores the lattice in the

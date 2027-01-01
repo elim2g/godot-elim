@@ -115,6 +115,34 @@ layout(rgba16f, set = 1, binding = 8) uniform restrict image2DArray light_cap_lu
 #endif
 // </ELIM>
 
+// <ELIM> Light steps (Lightmapper::light_steps_path): each kind of light's share of the
+// direct and bounced light, beside the light itself, which they leave alone. A group has
+// LIGHT_GROUP_SLICES layers. LIGHT_GROUP_BOUNCE_FIRST is the first group of the light that
+// bounces see: 0 when it is the light the lightmap shows. Values must match
+// LightmapperRD::LightGroup.
+#ifdef USE_LIGHT_GROUPS
+#define LIGHT_GROUP_SUN 0
+#define LIGHT_GROUP_POINTS 1
+#define LIGHT_GROUP_AREAS 2
+#define LIGHT_GROUP_DIRECT_COUNT 3
+#define LIGHT_GROUP_SKY 3
+#define LIGHT_GROUP_INDIRECT_COUNT 4
+
+#ifdef MODE_DIRECT_LIGHT
+layout(rgba16f, set = 1, binding = 9) uniform restrict image2DArray direct_groups;
+#endif
+
+#ifdef MODE_BOUNCE_LIGHT
+#define TRACK_BOUNCED_GROUPS
+layout(set = 1, binding = 7) uniform texture2DArray source_direct_groups;
+layout(rgba16f, set = 1, binding = 8) uniform restrict image2DArray indirect_groups;
+
+// What this texel's rays brought in, by the light it came from.
+vec3 bounced_groups[LIGHT_GROUP_INDIRECT_COUNT];
+#endif
+#endif
+// </ELIM>
+
 // <ELIM> Emitter-arc log encoding, shared by the direct pass and the pack pass.
 #if (defined(MODE_DIRECT_LIGHT) && defined(USE_EMITTER_ARCS)) || defined(MODE_PACK_EMITTER_ARCS)
 const float ARC_LOG_MIN = -10.0;
@@ -1308,6 +1336,18 @@ float probe_rays_begun_inside = 0.0;
 #endif
 // </ELIM>
 
+// <ELIM> Bounce chroma boost of one kind of light, as trace_indirect_light does for all of it.
+#ifdef TRACK_BOUNCED_GROUPS
+vec3 saturate_bounce(vec3 p_indirect) {
+	if (bake_params.bounce_saturation == 1.0) {
+		return p_indirect;
+	}
+	float lum = dot(p_indirect, vec3(0.2126, 0.7152, 0.0722));
+	return max(vec3(0.0), mix(vec3(lum), p_indirect, bake_params.bounce_saturation));
+}
+#endif
+// </ELIM>
+
 // <ELIM> r_sky_seen: the first segment reached the sky (a sky face, or a miss).
 // vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, float p_texel_size) {
 vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, float p_texel_size, out bool r_sky_seen) {
@@ -1334,6 +1374,9 @@ vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, f
 			// Sealed maps thus get sky ambient through sky apertures without CLEAR.
 			if ((surface_flags & SURFACE_FLAG_SKY) != 0u) {
 				light += throughput * trace_environment_color(ray_dir);
+#ifdef TRACK_BOUNCED_GROUPS
+				bounced_groups[LIGHT_GROUP_SKY] += throughput * trace_environment_color(ray_dir);
+#endif
 				r_sky_seen = (depth == 0u);
 				break;
 			}
@@ -1396,6 +1439,9 @@ vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, f
 			if ((surface_flags & SURFACE_FLAG_SURFACE_LIGHT) == 0u) {
 #endif
 				light += throughput * emissive * albedo_alpha.a;
+#ifdef TRACK_BOUNCED_GROUPS
+				bounced_groups[LIGHT_GROUP_SKY] += throughput * emissive * albedo_alpha.a;
+#endif
 			}
 			// </ELIM>
 			throughput = mix(throughput, throughput * albedo_alpha.rgb, albedo_alpha.a);
@@ -1411,6 +1457,13 @@ vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, f
 				indirect = max(vec3(0.0), mix(vec3(indirect_lum), indirect, bake_params.bounce_saturation));
 			}
 			light += indirect * bake_params.bounce_indirect_energy * albedo_alpha.a;
+#ifdef TRACK_BOUNCED_GROUPS
+			for (int group = 0; group < LIGHT_GROUP_DIRECT_COUNT; group++) {
+				const float group_layer = uvw.z + float((LIGHT_GROUP_BOUNCE_FIRST + group) * LIGHT_GROUP_SLICES);
+				const vec3 group_light = textureLod(sampler2DArray(source_direct_groups, linear_sampler), vec3(uvw.xy, group_layer), 0.0).rgb;
+				bounced_groups[group] += saturate_bounce(throughput * group_light) * bake_params.bounce_indirect_energy * albedo_alpha.a;
+			}
+#endif
 			// </ELIM>
 
 			if (albedo_alpha.a < 1.0) {
@@ -1445,6 +1498,9 @@ vec3 trace_indirect_light(vec3 p_position, vec3 p_ray_dir, inout uint r_noise, f
 			// Look for the environment color and stop bouncing.
 			light += throughput * trace_environment_color(ray_dir);
 			// <ELIM>
+#ifdef TRACK_BOUNCED_GROUPS
+			bounced_groups[LIGHT_GROUP_SKY] += throughput * trace_environment_color(ray_dir);
+#endif
 			r_sky_seen = (depth == 0u);
 			// </ELIM>
 			break;
@@ -1551,6 +1607,10 @@ void main() {
 #if defined(USE_LIGHT_CAP) && !defined(USE_SH_LIGHTMAPS)
 	vec4 cap_luma = vec4(0.0);
 #endif
+#ifdef USE_LIGHT_GROUPS
+	vec3 group_for_texture[LIGHT_GROUP_DIRECT_COUNT] = vec3[](vec3(0.0), vec3(0.0), vec3(0.0));
+	vec3 group_for_bounces[LIGHT_GROUP_DIRECT_COUNT] = vec3[](vec3(0.0), vec3(0.0), vec3(0.0));
+#endif
 	// </ELIM>
 
 #ifdef USE_SHADOWMASK
@@ -1638,6 +1698,20 @@ void main() {
 		light_for_bounces += light * lights.data[i].indirect_energy;
 
 		// <ELIM>
+#ifdef USE_LIGHT_GROUPS
+		{
+			int group = LIGHT_GROUP_POINTS;
+			if (lights.data[i].type == LIGHT_TYPE_DIRECTIONAL) {
+				group = LIGHT_GROUP_SUN;
+			} else if (lights.data[i].type == LIGHT_TYPE_AREA_POLY) {
+				group = LIGHT_GROUP_AREAS;
+			}
+			if (lights.data[i].static_bake) {
+				group_for_texture[group] += light;
+			}
+			group_for_bounces[group] += light * lights.data[i].indirect_energy;
+		}
+#endif
 #if defined(USE_LIGHT_CAP) && !defined(USE_SH_LIGHTMAPS)
 		if (lights.data[i].static_bake && lights.data[i].type == LIGHT_TYPE_AREA_POLY) {
 			const uint cap_class = floatBitsToUint(lights.data[i].shadow_blur);
@@ -1713,6 +1787,10 @@ void main() {
 			}
 			light_for_texture = max(light_for_texture - excess, -prev_tex / (to_stored * batch_weight));
 			light_for_bounces = max(light_for_bounces - excess, -prev_bounces / (to_stored * batch_weight));
+#ifdef USE_LIGHT_GROUPS
+			group_for_texture[LIGHT_GROUP_AREAS] -= excess;
+			group_for_bounces[LIGHT_GROUP_AREAS] -= excess;
+#endif
 		}
 	}
 #endif
@@ -1755,6 +1833,23 @@ void main() {
 	}
 	// </ELIM>
 #endif
+
+	// <ELIM> Each kind of light's share, accumulated like dest_light above.
+#ifdef USE_LIGHT_GROUPS
+	for (int group = 0; group < LIGHT_GROUP_DIRECT_COUNT; group++) {
+		const ivec3 group_pos = ivec3(atlas_pos, params.atlas_slice + group * LIGHT_GROUP_SLICES);
+		const vec3 prev_group = has_prev ? imageLoad(direct_groups, group_pos).rgb * prev_weight : vec3(0.0);
+		const vec3 group_light = max(prev_group + group_for_texture[group] * bake_params.exposure_normalization * batch_weight, vec3(0.0));
+		imageStore(direct_groups, group_pos, lm_round_half_rgb(vec4(group_light, sample_count), round_seed + 2u + uint(group)));
+#if LIGHT_GROUP_BOUNCE_FIRST > 0
+		const ivec3 bounce_pos = ivec3(atlas_pos, params.atlas_slice + (LIGHT_GROUP_BOUNCE_FIRST + group) * LIGHT_GROUP_SLICES);
+		const vec3 prev_bounce = has_prev ? imageLoad(direct_groups, bounce_pos).rgb * prev_weight : vec3(0.0);
+		const vec3 bounce_light = max(prev_bounce + group_for_bounces[group] * bake_params.exposure_normalization * batch_weight, vec3(0.0));
+		imageStore(direct_groups, bounce_pos, lm_round_half_rgb(vec4(bounce_light, sample_count), round_seed + 5u + uint(group)));
+#endif
+	}
+#endif
+	// </ELIM>
 
 #ifdef USE_SHADOWMASK
 	// <ELIM> Accumulate the shadowmask: the directional light lands in exactly one
@@ -1872,6 +1967,11 @@ void main() {
 	// </ELIM>
 	// <ELIM> Rays are cosine-distributed, so the hit fraction is cosine-weighted.
 	uint sky_hits = 0u;
+#ifdef TRACK_BOUNCED_GROUPS
+	for (int group = 0; group < LIGHT_GROUP_INDIRECT_COUNT; group++) {
+		bounced_groups[group] = vec3(0.0);
+	}
+#endif
 	// </ELIM>
 	for (uint i = params.ray_from; i < params.ray_to; i++) {
 		// <ELIM>
@@ -1930,6 +2030,13 @@ void main() {
 	accum.rgb += light_accum / ray_total;
 	// imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice), accum);
 	imageStore(accum_light, ivec3(atlas_pos, params.atlas_slice), lm_round_half_rgb(accum, round_seed));
+#ifdef TRACK_BOUNCED_GROUPS
+	for (int group = 0; group < LIGHT_GROUP_INDIRECT_COUNT; group++) {
+		const ivec3 group_pos = ivec3(atlas_pos, params.atlas_slice + group * LIGHT_GROUP_SLICES);
+		const vec3 group_light = imageLoad(indirect_groups, group_pos).rgb + bounced_groups[group] / ray_total;
+		imageStore(indirect_groups, group_pos, lm_round_half_rgb(vec4(group_light, sample_count), round_seed + 1u + uint(group)));
+	}
+#endif
 	// </ELIM>
 #endif
 

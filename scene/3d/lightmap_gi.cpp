@@ -1644,6 +1644,7 @@ void LightmapGI::_bake_gpu_internal(BakeState &p_state, Lightmapper::BakeStepFun
 	bsud.to_percent = 0.8;
 
 	p_state.lightmapper->raw_lightmap_path = p_state.raw_lightmap_path;
+	p_state.lightmapper->light_steps_path = p_state.light_steps_path;
 	p_state.gpu_err = p_state.lightmapper->bake(Lightmapper::BakeQuality(p_state.quality), p_state.use_denoiser, p_state.denoiser_strength, p_state.denoiser_range, p_state.bounces,
 			p_state.bounce_indirect_energy, p_state.bias, p_state.max_texture_size, p_state.directional, p_state.shadowmask_mode != LightmapGIData::SHADOWMASK_MODE_NONE, p_state.use_texture_for_bounces,
 			Lightmapper::GenerateProbes(p_state.gen_probes), p_state.environment_image, p_state.environment_transform, _lightmap_bake_step_function, &bsud, p_state.exposure_normalization, p_state.supersampling_factor,
@@ -1660,6 +1661,7 @@ void LightmapGI::_snapshot_bake_params(BakeState &r_state) const {
 	r_state.bounce_saturation = bounce_saturation;
 	r_state.jitter_passes = jitter_passes;
 	r_state.raw_lightmap_path = raw_lightmap_path;
+	r_state.light_steps_path = light_steps_path;
 	r_state.bias = bias;
 	r_state.max_texture_size = max_texture_size;
 	r_state.supersampling_factor = supersampling_enabled ? supersampling_factor : 1.0f;
@@ -1703,6 +1705,10 @@ LightmapGI::BakeError LightmapGI::_bake_finalize_internal(BakeState &p_state, Li
 		return gpu_err;
 	}
 	raw_lightmap_reused = lightmapper->raw_lightmap_reused;
+	bake_phases.clear();
+	for (const Lightmapper::Phase &phase : lightmapper->phases) {
+		bake_phases[phase.name] = double(phase.usec) / 1000000.0;
+	}
 	// </ELIM>
 
 	// POSTBAKE: Save Textures.
@@ -2398,6 +2404,18 @@ bool LightmapGI::is_raw_lightmap_reused() const {
 	return raw_lightmap_reused;
 }
 
+void LightmapGI::set_light_steps_path(const String &p_path) {
+	light_steps_path = p_path;
+}
+
+String LightmapGI::get_light_steps_path() const {
+	return light_steps_path;
+}
+
+Dictionary LightmapGI::get_bake_phases() const {
+	return bake_phases.duplicate();
+}
+
 void LightmapGI::set_probe_lattice(const Vector3 &p_origin, float p_spacing) {
 	probe_lattice_origin = p_origin;
 	probe_lattice_spacing = MAX(0.0f, p_spacing);
@@ -2542,6 +2560,9 @@ void LightmapGI::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_raw_lightmap_path", "path"), &LightmapGI::set_raw_lightmap_path);
 	ClassDB::bind_method(D_METHOD("get_raw_lightmap_path"), &LightmapGI::get_raw_lightmap_path);
 	ClassDB::bind_method(D_METHOD("is_raw_lightmap_reused"), &LightmapGI::is_raw_lightmap_reused);
+	ClassDB::bind_method(D_METHOD("set_light_steps_path", "path"), &LightmapGI::set_light_steps_path);
+	ClassDB::bind_method(D_METHOD("get_light_steps_path"), &LightmapGI::get_light_steps_path);
+	ClassDB::bind_method(D_METHOD("get_bake_phases"), &LightmapGI::get_bake_phases);
 	// </ELIM>
 	// <ELIM> Probes on a lattice.
 	ClassDB::bind_method(D_METHOD("set_probe_lattice", "origin", "spacing"), &LightmapGI::set_probe_lattice);
