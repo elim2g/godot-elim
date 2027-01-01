@@ -1643,8 +1643,8 @@ void LightmapGI::_bake_gpu_internal(BakeState &p_state, Lightmapper::BakeStepFun
 	bsud.from_percent = 0.2;
 	bsud.to_percent = 0.8;
 
-	p_state.lightmapper->raw_lightmap_path = p_state.raw_lightmap_path;
 	p_state.lightmapper->light_steps_path = p_state.light_steps_path;
+	p_state.lightmapper->start_from = Lightmapper::BakeStart(p_state.bake_start);
 	p_state.gpu_err = p_state.lightmapper->bake(Lightmapper::BakeQuality(p_state.quality), p_state.use_denoiser, p_state.denoiser_strength, p_state.denoiser_range, p_state.bounces,
 			p_state.bounce_indirect_energy, p_state.bias, p_state.max_texture_size, p_state.directional, p_state.shadowmask_mode != LightmapGIData::SHADOWMASK_MODE_NONE, p_state.use_texture_for_bounces,
 			Lightmapper::GenerateProbes(p_state.gen_probes), p_state.environment_image, p_state.environment_transform, _lightmap_bake_step_function, &bsud, p_state.exposure_normalization, p_state.supersampling_factor,
@@ -1660,8 +1660,8 @@ void LightmapGI::_snapshot_bake_params(BakeState &r_state) const {
 	r_state.bounce_indirect_energy = bounce_indirect_energy;
 	r_state.bounce_saturation = bounce_saturation;
 	r_state.jitter_passes = jitter_passes;
-	r_state.raw_lightmap_path = raw_lightmap_path;
 	r_state.light_steps_path = light_steps_path;
+	r_state.bake_start = bake_start;
 	r_state.bias = bias;
 	r_state.max_texture_size = max_texture_size;
 	r_state.supersampling_factor = supersampling_enabled ? supersampling_factor : 1.0f;
@@ -1704,7 +1704,7 @@ LightmapGI::BakeError LightmapGI::_bake_finalize_internal(BakeState &p_state, Li
 	if (gpu_err != BAKE_ERROR_OK) {
 		return gpu_err;
 	}
-	raw_lightmap_reused = lightmapper->raw_lightmap_reused;
+	last_bake_start = BakeStart(lightmapper->started_from);
 	bake_phases.clear();
 	for (const Lightmapper::Phase &phase : lightmapper->phases) {
 		bake_phases[phase.name] = double(phase.usec) / 1000000.0;
@@ -2392,24 +2392,25 @@ int LightmapGI::get_jitter_passes() const {
 	return jitter_passes;
 }
 
-void LightmapGI::set_raw_lightmap_path(const String &p_path) {
-	raw_lightmap_path = p_path;
-}
-
-String LightmapGI::get_raw_lightmap_path() const {
-	return raw_lightmap_path;
-}
-
-bool LightmapGI::is_raw_lightmap_reused() const {
-	return raw_lightmap_reused;
-}
-
 void LightmapGI::set_light_steps_path(const String &p_path) {
 	light_steps_path = p_path;
 }
 
 String LightmapGI::get_light_steps_path() const {
 	return light_steps_path;
+}
+
+void LightmapGI::set_bake_start(BakeStart p_start) {
+	ERR_FAIL_INDEX(p_start, BAKE_START_DENOISER + 1);
+	bake_start = p_start;
+}
+
+LightmapGI::BakeStart LightmapGI::get_bake_start() const {
+	return bake_start;
+}
+
+LightmapGI::BakeStart LightmapGI::get_last_bake_start() const {
+	return last_bake_start;
 }
 
 Dictionary LightmapGI::get_bake_phases() const {
@@ -2557,11 +2558,11 @@ void LightmapGI::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_bounce_saturation"), &LightmapGI::get_bounce_saturation);
 	ClassDB::bind_method(D_METHOD("set_jitter_passes", "passes"), &LightmapGI::set_jitter_passes);
 	ClassDB::bind_method(D_METHOD("get_jitter_passes"), &LightmapGI::get_jitter_passes);
-	ClassDB::bind_method(D_METHOD("set_raw_lightmap_path", "path"), &LightmapGI::set_raw_lightmap_path);
-	ClassDB::bind_method(D_METHOD("get_raw_lightmap_path"), &LightmapGI::get_raw_lightmap_path);
-	ClassDB::bind_method(D_METHOD("is_raw_lightmap_reused"), &LightmapGI::is_raw_lightmap_reused);
 	ClassDB::bind_method(D_METHOD("set_light_steps_path", "path"), &LightmapGI::set_light_steps_path);
 	ClassDB::bind_method(D_METHOD("get_light_steps_path"), &LightmapGI::get_light_steps_path);
+	ClassDB::bind_method(D_METHOD("set_bake_start", "start"), &LightmapGI::set_bake_start);
+	ClassDB::bind_method(D_METHOD("get_bake_start"), &LightmapGI::get_bake_start);
+	ClassDB::bind_method(D_METHOD("get_last_bake_start"), &LightmapGI::get_last_bake_start);
 	ClassDB::bind_method(D_METHOD("get_bake_phases"), &LightmapGI::get_bake_phases);
 	// </ELIM>
 	// <ELIM> Probes on a lattice.
@@ -2674,6 +2675,12 @@ void LightmapGI::_bind_methods() {
 	BIND_ENUM_CONSTANT(BAKE_QUALITY_MEDIUM);
 	BIND_ENUM_CONSTANT(BAKE_QUALITY_HIGH);
 	BIND_ENUM_CONSTANT(BAKE_QUALITY_ULTRA);
+
+	// <ELIM>
+	BIND_ENUM_CONSTANT(BAKE_START_DIRECT);
+	BIND_ENUM_CONSTANT(BAKE_START_BOUNCES);
+	BIND_ENUM_CONSTANT(BAKE_START_DENOISER);
+	// </ELIM>
 
 	BIND_ENUM_CONSTANT(GENERATE_PROBES_DISABLED);
 	BIND_ENUM_CONSTANT(GENERATE_PROBES_SUBDIV_4);

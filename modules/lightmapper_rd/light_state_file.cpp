@@ -1,15 +1,15 @@
 /**************************************************************************/
-/*  raw_lightmap_file.cpp                                                 */
+/*  light_state_file.cpp                                                  */
 /**************************************************************************/
 /* TURNT ADDITION -- not upstream Godot.                                  */
 /**************************************************************************/
 
-#include "raw_lightmap_file.h"
+#include "light_state_file.h"
 
 #include "core/io/dir_access.h"
 
-static constexpr uint32_t RAW_LIGHTMAP_MAGIC = 0x4D4C5752; // "RWLM"
-static constexpr uint32_t RAW_LIGHTMAP_VERSION = 1;
+static constexpr uint32_t LIGHT_STATE_MAGIC = 0x53544C54; // "TLTS"
+static constexpr uint32_t LIGHT_STATE_VERSION = 1;
 
 // A map is baked at more than one place in the world, which moves its rounding errors.
 static constexpr float POSITION_TOLERANCE = 0.01f;
@@ -30,7 +30,7 @@ struct Writer {
 		return value(count) && (count == 0 || file->store_buffer((const uint8_t *)p_array.ptr(), count * sizeof(T)));
 	}
 
-	bool meshes(LocalVector<RawLightmapFile::Mesh> &p_meshes) {
+	bool meshes(LocalVector<LightStateFile::Mesh> &p_meshes) {
 		uint32_t count = p_meshes.size();
 		return value(count);
 	}
@@ -54,7 +54,7 @@ struct Reader {
 		return count == 0 || file->get_buffer((uint8_t *)r_array.ptrw(), count * sizeof(T)) == count * sizeof(T);
 	}
 
-	bool meshes(LocalVector<RawLightmapFile::Mesh> &r_meshes) {
+	bool meshes(LocalVector<LightStateFile::Mesh> &r_meshes) {
 		uint32_t count = 0;
 		if (!value(count) || count > file->get_length() / sizeof(Vector3i)) {
 			return false;
@@ -66,18 +66,19 @@ struct Reader {
 
 // The order of the fields in the file, for both directions.
 template <typename S>
-bool layout_fields(S &p_stream, RawLightmapFile::Layout &p_layout) {
+bool layout_fields(S &p_stream, LightStateFile::Layout &p_layout) {
 	bool ok = p_stream.value(p_layout.atlas_size) &&
 			p_stream.value(p_layout.atlas_slices) &&
 			p_stream.value(p_layout.supersampling_factor) &&
 			p_stream.value(p_layout.jitter_passes) &&
 			p_stream.value(p_layout.denoiser_range) &&
 			p_stream.value(p_layout.textures) &&
+			p_stream.value(p_layout.light_group_layers) &&
 			p_stream.array(p_layout.probes) &&
 			p_stream.meshes(p_layout.meshes);
 
 	for (uint32_t i = 0; ok && i < p_layout.meshes.size(); i++) {
-		RawLightmapFile::Mesh &mesh = p_layout.meshes[i];
+		LightStateFile::Mesh &mesh = p_layout.meshes[i];
 		ok = p_stream.value(mesh.size) &&
 				p_stream.value(mesh.atlas_offset) &&
 				p_stream.array(mesh.points) &&
@@ -106,7 +107,7 @@ bool same_positions(const Vector<Vector3> &p_a, const Vector<Vector3> &p_b) {
 
 } // namespace
 
-bool RawLightmapFile::open_read(const String &p_path) {
+bool LightStateFile::open_read(const String &p_path) {
 	close();
 	file = FileAccess::open(p_path, FileAccess::READ);
 	if (file.is_null()) {
@@ -116,7 +117,7 @@ bool RawLightmapFile::open_read(const String &p_path) {
 	Reader reader{ file.ptr() };
 	uint32_t magic = 0;
 	uint32_t version = 0;
-	if (!reader.value(magic) || !reader.value(version) || magic != RAW_LIGHTMAP_MAGIC || version != RAW_LIGHTMAP_VERSION || !layout_fields(reader, layout)) {
+	if (!reader.value(magic) || !reader.value(version) || magic != LIGHT_STATE_MAGIC || version != LIGHT_STATE_VERSION || !layout_fields(reader, layout)) {
 		close();
 		return false;
 	}
@@ -124,7 +125,7 @@ bool RawLightmapFile::open_read(const String &p_path) {
 	return true;
 }
 
-Vector<uint8_t> RawLightmapFile::read_block() {
+Vector<uint8_t> LightStateFile::read_block() {
 	Vector<uint8_t> data;
 	Reader reader{ file.ptr() };
 	if (!reader.array(data)) {
@@ -134,7 +135,7 @@ Vector<uint8_t> RawLightmapFile::read_block() {
 	return data;
 }
 
-bool RawLightmapFile::open_write(const String &p_path) {
+bool LightStateFile::open_write(const String &p_path) {
 	close();
 	path = p_path;
 	file = FileAccess::open(p_path + ".tmp", FileAccess::WRITE);
@@ -143,19 +144,19 @@ bool RawLightmapFile::open_write(const String &p_path) {
 	}
 
 	Writer writer{ file.ptr() };
-	uint32_t magic = RAW_LIGHTMAP_MAGIC;
-	uint32_t version = RAW_LIGHTMAP_VERSION;
+	uint32_t magic = LIGHT_STATE_MAGIC;
+	uint32_t version = LIGHT_STATE_VERSION;
 	all_written = writer.value(magic) && writer.value(version) && layout_fields(writer, layout);
 	return all_written;
 }
 
-void RawLightmapFile::write_block(const Vector<uint8_t> &p_data) {
+void LightStateFile::write_block(const Vector<uint8_t> &p_data) {
 	Vector<uint8_t> data = p_data;
 	Writer writer{ file.ptr() };
 	all_written = writer.array(data) && all_written;
 }
 
-bool RawLightmapFile::commit() {
+bool LightStateFile::commit() {
 	if (file.is_null()) {
 		return false;
 	}
@@ -172,11 +173,11 @@ bool RawLightmapFile::commit() {
 	return false;
 }
 
-void RawLightmapFile::close() {
+void LightStateFile::close() {
 	file.unref();
 }
 
-String RawLightmapFile::find_mismatch(const Layout &p_saved, const Layout &p_wanted) {
+String LightStateFile::find_mismatch(const Layout &p_saved, const Layout &p_wanted) {
 	if (p_saved.supersampling_factor != p_wanted.supersampling_factor) {
 		return "other supersampling";
 	}

@@ -31,7 +31,7 @@
 #pragma once
 
 // <ELIM>
-#include "raw_lightmap_file.h"
+#include "light_state_file.h"
 // </ELIM>
 
 #include "core/templates/local_vector.h"
@@ -387,7 +387,7 @@ class LightmapperRD : public Lightmapper {
 		uint32_t pad;
 	};
 
-	BakeError _blit_meshes_into_atlas(int p_max_texture_size, int p_denoiser_range, Vector<Ref<Image>> &albedo_images, Vector<Ref<Image>> &emission_images, AABB &bounds, Size2i &atlas_size, int &atlas_slices, float p_supersampling_factor, BakeStepFunc p_step_function, void *p_bake_userdata, /* <ELIM> */ const RawLightmapFile::Layout *p_saved_layout = nullptr /* </ELIM> */);
+	BakeError _blit_meshes_into_atlas(int p_max_texture_size, int p_denoiser_range, Vector<Ref<Image>> &albedo_images, Vector<Ref<Image>> &emission_images, AABB &bounds, Size2i &atlas_size, int &atlas_slices, float p_supersampling_factor, BakeStepFunc p_step_function, void *p_bake_userdata, /* <ELIM> */ const LightStateFile::Layout *p_saved_layout = nullptr /* </ELIM> */);
 	void _create_acceleration_structures(RenderingDevice *rd, Size2i atlas_size, int atlas_slices, AABB &bounds, int grid_size, uint32_t p_cluster_size, Vector<Probe> &probe_positions, GenerateProbes p_generate_probes, Vector<int> &slice_triangle_count, Vector<int> &slice_seam_count, RID &vertex_buffer, RID &triangle_buffer, RID &lights_buffer, RID &r_triangle_indices_buffer, RID &r_cluster_indices_buffer, RID &r_cluster_aabbs_buffer, RID &probe_positions_buffer, RID &grid_texture, RID &seams_buffer, RID &r_poly_verts_buffer, BakeStepFunc p_step_function, void *p_bake_userdata);
 	// <ELIM> The atlas is rastered once per jittered pass, so what every raster shares
 	// is created once.
@@ -400,20 +400,25 @@ class LightmapperRD : public Lightmapper {
 	static LocalVector<Vector2> _jitter_offsets(int p_passes);
 	RasterTargets _create_raster_targets(RenderingDevice *rd, int atlas_slices, RID position_tex, RID unocclude_tex, RID normal_tex, RID raster_depth_buffer, RID rasterize_shader);
 	void _raster_geometry(RenderingDevice *rd, const RasterTargets &p_targets, const Vector2 &p_texel_offset, bool p_mark_edges, Size2i atlas_size, int atlas_slices, int grid_size, AABB bounds, float p_bias, const Vector<int> &slice_triangle_count, RID raster_base_uniform);
-	// The textures a raw lightmap holds (see Lightmapper::raw_lightmap_path), in file
-	// order. A bake leaves the ones it does not use null.
-	enum RawTexture {
-		RAW_LIGHT,
-		RAW_SHADOWMASK,
-		RAW_SKY_VISIBILITY,
-		RAW_ARC_A,
-		RAW_ARC_B,
-		RAW_TEXTURE_COUNT,
+	// The textures that make up a bake's light between its steps, in file order. A bake
+	// leaves the ones it does not use null.
+	enum StateTexture {
+		STATE_LIGHT,
+		STATE_SHADOWMASK,
+		STATE_SKY_VISIBILITY,
+		STATE_ARC_A,
+		STATE_ARC_B,
+		STATE_BOUNCE_SOURCE, // The direct light as bounces see it.
+		STATE_LIGHT_GROUPS, // And each kind of light's share of it.
+		STATE_TEXTURE_COUNT,
 	};
-	RawLightmapFile::Layout _raw_lightmap_layout(float p_supersampling_factor, int p_jitter_passes) const;
-	bool _open_raw_lightmap(RawLightmapFile &r_file, int p_max_texture_size, float p_supersampling_factor, int p_jitter_passes) const;
-	bool _load_raw_textures(RenderingDevice *rd, RawLightmapFile &p_file, const RID *p_textures) const;
-	void _save_raw_lightmap(RenderingDevice *rd, const RawLightmapFile::Layout &p_layout, const RID *p_textures, RID p_light_probe_buffer) const;
+	// Which of them the file to start from holds (see Lightmapper::start_from).
+	static uint32_t _state_textures(BakeStart p_start, const RID *p_textures);
+	String _light_state_path(BakeStart p_start) const;
+	LightStateFile::Layout _light_state_layout(float p_supersampling_factor, int p_jitter_passes) const;
+	bool _open_light_state(LightStateFile &r_file, int p_max_texture_size, float p_supersampling_factor, int p_jitter_passes) const;
+	bool _load_light_state(RenderingDevice *rd, LightStateFile &p_file, const RID *p_textures) const;
+	void _save_light_state(RenderingDevice *rd, BakeStart p_start, const LightStateFile::Layout &p_layout, const RID *p_textures, RID p_light_probe_buffer);
 	BakeError _mark_stand_ins(RenderingDevice *rd, const Ref<RDShaderFile> &compute_shader, RID compute_base_uniform_set, const PushConstant &p_push_constant, bool p_is_first_pass, const RID *p_textures, RID p_position_tex, RID p_normal_tex, const Size2i &atlas_size, int atlas_slices);
 	BakeError _decode_mask(RenderingDevice *rd, const Ref<RDShaderFile> &compute_shader, RID compute_base_uniform_set, const PushConstant &p_push_constant, RID p_mask_tex, const Size2i &atlas_size, int atlas_slices);
 
@@ -438,7 +443,10 @@ class LightmapperRD : public Lightmapper {
 		LIGHT_STEP_COUNT,
 	};
 	static LightGroup _light_group(LightType p_type);
+	String _light_step_path(int p_step, int p_slice) const;
+	void _clear_light_steps() const;
 	void _save_light_step(RenderingDevice *rd, LightStep p_step, RID p_tex, const Size2i &p_atlas_size, int p_atlas_slices);
+	void _exclude_from_phase(uint64_t p_usec);
 
 	// Ends the phase before it. Saving steps is timed as a phase of its own.
 	void _begin_phase(const String &p_name);

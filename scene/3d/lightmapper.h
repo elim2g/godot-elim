@@ -209,16 +209,20 @@ public:
 	// <ELIM>
 	static constexpr int MAX_JITTER_PASSES = 64;
 
-	// A file with the lighting as traced, before denoising. When it holds this bake's
-	// meshes, bake() starts from it and traces nothing; otherwise bake() traces and
-	// writes it. Empty: neither.
-	String raw_lightmap_path;
-	bool raw_lightmap_reused = false; // Whether the last bake() started from the file.
-
 	// A folder that gets the light as it stands after each step of the bake, and each
 	// kind of light's share of it: one Image per step and atlas slice. The bake itself
 	// is the same with or without it. Empty: off.
 	String light_steps_path;
+
+	// The first step to do; the light of those before it comes from light_steps_path,
+	// where the last bake left it. bake() does them all when that is not of its meshes.
+	enum BakeStart {
+		BAKE_START_DIRECT,
+		BAKE_START_BOUNCES,
+		BAKE_START_DENOISER,
+	};
+	BakeStart start_from = BAKE_START_DIRECT;
+	BakeStart started_from = BAKE_START_DIRECT; // Where the last bake() did start.
 
 	// What the last bake() spent its time on, in order.
 	struct Phase {

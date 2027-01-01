@@ -1,11 +1,11 @@
 /**************************************************************************/
-/*  raw_lightmap_file.h                                                   */
+/*  light_state_file.h                                                    */
 /**************************************************************************/
 /* TURNT ADDITION -- not upstream Godot.                                  */
 /*                                                                        */
-/* A bake's lighting as it was traced, before denoising. A later bake of  */
-/* the same meshes starts from the file instead of tracing, so denoiser   */
-/* settings can be compared on the same lighting.                         */
+/* A bake's light as it stood after one of its steps. A later bake of the */
+/* same meshes starts from the file instead of tracing that light again,  */
+/* so what comes after can be compared on the same light.                 */
 /**************************************************************************/
 
 #pragma once
@@ -16,7 +16,7 @@
 #include "core/math/vector3i.h"
 #include "core/templates/local_vector.h"
 
-class RawLightmapFile {
+class LightStateFile {
 public:
 	struct Mesh {
 		Size2i size; // Empty for a mesh without a lightmap.
@@ -32,6 +32,7 @@ public:
 		int32_t jitter_passes = 1;
 		int32_t denoiser_range = 1;
 		uint32_t textures = 0; // One bit per texture the file holds.
+		int32_t light_group_layers = 0; // Per atlas slice, of the kinds of light kept apart.
 		LocalVector<Mesh> meshes;
 		Vector<Vector3> probes;
 	};

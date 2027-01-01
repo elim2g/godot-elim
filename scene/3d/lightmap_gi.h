@@ -188,6 +188,14 @@ public:
 		BAKE_QUALITY_ULTRA,
 	};
 
+	// <ELIM> Values match Lightmapper::BakeStart.
+	enum BakeStart {
+		BAKE_START_DIRECT,
+		BAKE_START_BOUNCES,
+		BAKE_START_DENOISER,
+	};
+	// </ELIM>
+
 	enum GenerateProbes {
 		GENERATE_PROBES_DISABLED,
 		GENERATE_PROBES_SUBDIV_4,
@@ -232,11 +240,10 @@ private:
 	float bounce_saturation = 1.0;
 	// Accumulated passes over sub-texel sample positions. 1 = upstream-identical.
 	int jitter_passes = 1;
-	// See set_raw_lightmap_path.
-	String raw_lightmap_path;
-	bool raw_lightmap_reused = false;
 	// See set_light_steps_path.
 	String light_steps_path;
+	BakeStart bake_start = BAKE_START_DIRECT;
+	BakeStart last_bake_start = BAKE_START_DIRECT;
 	Dictionary bake_phases;
 	// </ELIM>
 	float bias = 0.0005;
@@ -284,8 +291,8 @@ private:
 		float bounce_indirect_energy = 1.0;
 		float bounce_saturation = 1.0;
 		int jitter_passes = 1;
-		String raw_lightmap_path;
 		String light_steps_path;
+		BakeStart bake_start = BAKE_START_DIRECT;
 		float bias = 0.0005;
 		int max_texture_size = 16384;
 		float supersampling_factor = 1.0;
@@ -452,17 +459,17 @@ public:
 	// a different position inside each texel, and the passes are averaged.
 	void set_jitter_passes(int p_passes);
 	int get_jitter_passes() const;
-	// For comparing denoiser settings: a bake saves its lighting to this file as it was
-	// traced, and the next bakes of the same meshes load it instead of tracing. They do
-	// not notice other lights or bounces. Empty = off.
-	void set_raw_lightmap_path(const String &p_path);
-	String get_raw_lightmap_path() const;
-	bool is_raw_lightmap_reused() const; // Whether the last finished bake loaded the file.
 	// For looking into a bake: an existing folder that gets the light after each step of
 	// the next bakes, and the share of each kind of light, as one Image file per step and
 	// atlas slice ("<order>-<step>.<slice>.res"). It does not change the bake. Empty = off.
 	void set_light_steps_path(const String &p_path);
 	String get_light_steps_path() const;
+	// The first step the next bakes do. They take the light before it from that folder, as
+	// the last bake of the same meshes left it, and do not notice that its lights changed.
+	// A bake that finds nothing fitting there starts from the direct light.
+	void set_bake_start(BakeStart p_start);
+	BakeStart get_bake_start() const;
+	BakeStart get_last_bake_start() const; // Where the last finished bake did start.
 	// Phase name -> seconds the last finished bake spent in it on the GPU thread, in order.
 	Dictionary get_bake_phases() const;
 	// </ELIM>
@@ -533,4 +540,7 @@ VARIANT_ENUM_CAST(LightmapGIData::ShadowmaskMode);
 VARIANT_ENUM_CAST(LightmapGI::BakeQuality);
 VARIANT_ENUM_CAST(LightmapGI::GenerateProbes);
 VARIANT_ENUM_CAST(LightmapGI::BakeError);
+// <ELIM>
+VARIANT_ENUM_CAST(LightmapGI::BakeStart);
+// </ELIM>
 VARIANT_ENUM_CAST(LightmapGI::EnvironmentMode);
